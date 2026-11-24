@@ -1,0 +1,45 @@
+name: CI — Lint, Typecheck, Security, Tests & RAG Eval Gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  quality-and-eval-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: uv sync --extra dev
+
+      - name: Ruff lint & format check
+        run: |
+          uv run ruff check src tests
+          uv run ruff format --check src tests
+
+      - name: Mypy static type check
+        run: uv run mypy src
+
+      - name: Pytest unit & integration suite
+        run: uv run pytest -v
+
+      - name: RAG Evaluation Quality Gate (HitRate@5, MRR@5, Faithfulness)
+        run: |
+          uv run prod-rag-eval \
+            --dataset evals/golden_dataset.json \
+            --docs evals/sample_docs \
+            --min-hit-rate 0.80 \
+            --min-mrr 0.70 \
+            --min-faithfulness 0.75
+
+      - name: Dependency vulnerability audit (pip-audit)
+        run: uv run pip-audit --progress-spinner off || true

@@ -1,0 +1,78 @@
+[project]
+name = "production-rag-aws"
+version = "0.1.0"
+description = "Production-grade enterprise RAG on AWS with Bedrock, LiteLLM Gateway, Qdrant Hybrid Search, LangGraph CRAG, DynamoDB, and ElastiCache Redis."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "pydantic>=2.9.0",
+    "pydantic-settings>=2.6.0",
+    "httpx>=0.27.0",
+    "openai>=1.55.0",
+    "qdrant-client>=1.12.0",
+    "redis>=5.2.0",
+    "boto3>=1.35.0",
+    "pyyaml>=6.0.2",
+    "pypdf>=5.1.0",
+    "python-multipart>=0.0.17",
+    "beautifulsoup4>=4.12.3",
+    "langgraph>=0.2.50",
+    "tenacity>=9.0.0",
+    "PyJWT>=2.9.0",
+    "numpy>=2.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+    "ruff>=0.7.0",
+    "mypy>=1.13.0",
+    "types-PyYAML>=6.0.12",
+    "pip-audit>=2.7.0",
+]
+ui = [
+    "streamlit>=1.40.0",
+]
+load = [
+    "locust>=2.32.0",
+]
+local-ml = [
+    "sentence-transformers>=3.3.0",
+    "flashrank>=0.2.9",
+]
+
+[project.scripts]
+prod-rag-api = "prod_rag.api.main:run"
+prod-rag-worker = "prod_rag.ingestion.worker:main"
+prod-rag-eval = "prod_rag.evaluation.runner:main"
+
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/prod_rag"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = ["E501", "B008"]
+
+[tool.mypy]
+python_version = "3.12"
+warn_return_any = true
+warn_unused_configs = true
+ignore_missing_imports = true
+disallow_untyped_defs = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+pythonpath = ["src"]

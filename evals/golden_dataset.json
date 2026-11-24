@@ -1,0 +1,32 @@
+[
+  {
+    "question": "How does the LiteLLM ECS container authenticate to AWS Bedrock without static access keys?",
+    "expected_doc_ids": ["aws_bedrock_architecture"],
+    "reference_answer": "The LiteLLM ECS container uses an IAM Task Role with least-privilege Bedrock permissions and sends traffic over a PrivateLink VPC Interface Endpoint."
+  },
+  {
+    "question": "Which model handles rag-fast query rewriting and document grading?",
+    "expected_doc_ids": ["aws_bedrock_architecture"],
+    "reference_answer": "rag-fast routes to AWS Bedrock Amazon Nova Lite for low-cost query rewriting and CRAG document grading."
+  },
+  {
+    "question": "How does zero-downtime re-indexing work in Qdrant using collection aliases?",
+    "expected_doc_ids": ["qdrant_indexing_runbook"],
+    "reference_answer": "Queries target the docs_active alias; engineers backfill docs_v2 from S3 and atomically switch docs_active to docs_v2 via POST /v1/index/alias."
+  },
+  {
+    "question": "What happens when an SQS ingestion job fails 3 times?",
+    "expected_doc_ids": ["qdrant_indexing_runbook"],
+    "reference_answer": "After 3 failed attempts (maxReceiveCount = 3), SQS moves the message to the Dead-Letter Queue (DLQ) and triggers a CloudWatch Alarm."
+  },
+  {
+    "question": "How is cross-tenant cache poisoning prevented in ElastiCache Redis?",
+    "expected_doc_ids": ["security_acl_policy"],
+    "reference_answer": "Every Redis cache key is prefixed with tenant_id and a SHA-256 hash of the caller's sorted roles, and invalidated on ingest or GDPR delete."
+  },
+  {
+    "question": "What are the production disaster recovery RPO and RTO targets?",
+    "expected_doc_ids": ["security_acl_policy"],
+    "reference_answer": "RPO is 24 hours via daily Qdrant snapshots to S3 and RTO is 30 minutes."
+  }
+]

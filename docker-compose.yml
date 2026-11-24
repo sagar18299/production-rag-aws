@@ -1,0 +1,96 @@
+# Full local parity stack: FastAPI API + SQS Worker + Stateless LiteLLM Proxy + Qdrant + Redis + DynamoDB Local
+
+services:
+  qdrant:
+    image: qdrant/qdrant:v1.12.5
+    ports:
+      - "6333:6333"
+      - "6334:6334"
+    volumes:
+      - qdrant_data:/qdrant/storage
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:6333/readyz || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  dynamodb-local:
+    image: amazon/dynamodb-local:latest
+    ports:
+      - "8001:8000"
+    command: ["-jar", "DynamoDBLocal.jar", "-inMemory", "-sharedDb"]
+
+  litellm:
+    image: ghcr.io/berriai/litellm:main-latest
+    ports:
+      - "4000:4000"
+    volumes:
+      - ./litellm_config.yaml:/app/config.yaml:ro
+    environment:
+      - AWS_REGION=${AWS_REGION:-us-east-1}
+      - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID:-}
+      - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY:-}
+      - AWS_SESSION_TOKEN=${AWS_SESSION_TOKEN:-}
+      - GROQ_API_KEY=${GROQ_API_KEY:-}
+      - LLM_GATEWAY_API_KEY=${LLM_GATEWAY_API_KEY:-sk-litellm-dev-master-key}
+    command: ["--config", "/app/config.yaml", "--port", "4000", "--num_workers", "2"]
+
+  rag-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      - APP_ENV=dev
+      - LLM_GATEWAY_MODE=${LLM_GATEWAY_MODE:-gateway}
+      - LLM_GATEWAY_BASE_URL=http://litellm:4000/v1
+      - LLM_GATEWAY_API_KEY=${LLM_GATEWAY_API_KEY:-sk-litellm-dev-master-key}
+      - QDRANT_URL=http://qdrant:6333
+      - EMBEDDING_DIM=${EMBEDDING_DIM:-1024}
+      - REDIS_URL=redis://redis:6379/0
+      - DYNAMODB_MODE=memory
+      - AWS_REGION=${AWS_REGION:-us-east-1}
+    depends_on:
+      qdrant:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      litellm:
+        condition: service_started
+
+  rag-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["prod-rag-worker"]
+    environment:
+      - APP_ENV=dev
+      - LLM_GATEWAY_MODE=${LLM_GATEWAY_MODE:-gateway}
+      - LLM_GATEWAY_BASE_URL=http://litellm:4000/v1
+      - LLM_GATEWAY_API_KEY=${LLM_GATEWAY_API_KEY:-sk-litellm-dev-master-key}
+      - QDRANT_URL=http://qdrant:6333
+      - EMBEDDING_DIM=${EMBEDDING_DIM:-1024}
+      - DYNAMODB_MODE=memory
+      - SQS_INGESTION_QUEUE_URL=${SQS_INGESTION_QUEUE_URL:-}
+      - S3_DOCUMENTS_BUCKET=${S3_DOCUMENTS_BUCKET:-}
+      - AWS_REGION=${AWS_REGION:-us-east-1}
+    depends_on:
+      qdrant:
+        condition: service_healthy
+      litellm:
+        condition: service_started
+
+volumes:
+  qdrant_data:
