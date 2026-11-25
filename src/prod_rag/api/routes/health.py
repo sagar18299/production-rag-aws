@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from fastapi import APIRouter, Depends, Response, status
 
 from prod_rag.api.deps import AppContainer, get_container
@@ -19,11 +21,17 @@ async def readiness(
     response: Response,
     container: AppContainer = Depends(get_container),
 ) -> dict[str, object]:
+    qdrant_ok, redis_ok, dynamo_ok, gateway_ok = await asyncio.gather(
+        asyncio.to_thread(container.store.health_check),
+        asyncio.to_thread(container.cache.health_check),
+        asyncio.to_thread(container.db.health_check),
+        container.gateway.health_check(),
+    )
     checks = {
-        "qdrant": container.store.health_check(),
-        "redis": container.cache.health_check(),
-        "dynamodb": container.db.health_check(),
-        "llm_gateway": await container.gateway.health_check(),
+        "qdrant": qdrant_ok,
+        "redis": redis_ok,
+        "dynamodb": dynamo_ok,
+        "llm_gateway": gateway_ok,
     }
     all_ok = all(checks.values())
     if not all_ok:

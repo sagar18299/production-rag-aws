@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 
 from fastapi import APIRouter, Depends, File, Form, UploadFile
 
 from prod_rag.api.deps import AppContainer, get_container, get_current_tenant, require_admin
-from prod_rag.exceptions import DocumentNotFoundError
+from prod_rag.exceptions import DocumentNotFoundError, EmptyDocumentError
 from prod_rag.ingestion.loaders import extract_text_from_bytes
 from prod_rag.models.schemas import (
     AliasSwitchRequest,
@@ -36,7 +37,7 @@ async def ingest_text(
         metadata=req.metadata,
     )
     res = await container.ingestion.ingest_document(doc, async_mode=req.async_mode)
-    container.cache.invalidate_tenant_cache(tenant.tenant_id)
+    await asyncio.to_thread(container.cache.invalidate_tenant_cache, tenant.tenant_id)
     return res
 
 
@@ -51,7 +52,11 @@ async def ingest_file(
 ) -> IngestResponse:
     raw_bytes = await file.read()
     filename = file.filename or "upload.txt"
-    text = extract_text_from_bytes(filename, raw_bytes)
+    text = await asyncio.to_thread(extract_text_from_bytes, filename, raw_bytes)
+    if not text.strip():
+        raise EmptyDocumentError(
+            f"No extractable text found in '{filename}'. If this is a scanned or image-only PDF, run OCR or upload a text-selectable document."
+        )
     roles = [r.strip() for r in access_roles.split(",") if r.strip()] or ["engineering"]
     doc = RawDocument(
         doc_id=doc_id or f"doc-{uuid.uuid4().hex[:12]}",
@@ -62,7 +67,7 @@ async def ingest_file(
         metadata={"uploaded_by": tenant.user_id},
     )
     res = await container.ingestion.ingest_document(doc, async_mode=async_mode)
-    container.cache.invalidate_tenant_cache(tenant.tenant_id)
+    await asyncio.to_thread(container.cache.invalidate_tenant_cache, tenant.tenant_id)
     return res
 
 
@@ -71,7 +76,7 @@ async def list_documents(
     tenant: TenantContext = Depends(get_current_tenant),
     container: AppContainer = Depends(get_container),
 ) -> list[DocumentRecord]:
-    return container.db.list_documents(tenant.tenant_id)
+    return await asyncio.to_thread(container.db.list_documents, tenant.tenant_id)
 
 
 @router.get("/documents/{doc_id}", response_model=DocumentRecord)
@@ -80,7 +85,7 @@ async def get_document_status(
     tenant: TenantContext = Depends(get_current_tenant),
     container: AppContainer = Depends(get_container),
 ) -> DocumentRecord:
-    rec = container.db.get_document(tenant.tenant_id, doc_id)
+    rec = await asyncio.to_thread(container.db.get_document, tenant.tenant_id, doc_id)
     if not rec:
         raise DocumentNotFoundError(
             f"Document '{doc_id}' not found for tenant '{tenant.tenant_id}'."
@@ -94,8 +99,8 @@ async def delete_document(
     tenant: TenantContext = Depends(get_current_tenant),
     container: AppContainer = Depends(get_container),
 ) -> dict[str, str]:
-    container.ingestion.delete_document(tenant, doc_id)
-    container.cache.invalidate_tenant_cache(tenant.tenant_id)
+    await asyncio.to_thread(container.ingestion.delete_document, tenant, doc_id)
+    await asyncio.to_thread(container.cache.invalidate_tenant_cache, tenant.tenant_id)
     return {"status": "deleted", "doc_id": doc_id}
 
 
@@ -106,4 +111,6 @@ async def switch_index_alias(
     container: AppContainer = Depends(get_container),
 ) -> dict[str, str]:
     """Atomically swap Qdrant collection alias for zero-downtime re-indexing (admin only)."""
-    return container.store.switch_alias(req.alias_name, req.target_collection)
+    return await asyncio.to_thread(
+        container.store.switch_alias, req.alias_name, req.target_collection
+    )

@@ -65,3 +65,39 @@ variable "enable_bedrock_privatelink" {
   default     = true
   description = "Create a VPC Interface Endpoint (PrivateLink) for bedrock-runtime."
 }
+
+variable "app_image_tag" {
+  type        = string
+  default     = "initial"
+  description = "Immutable ECR image tag for rag-api and rag-worker."
+}
+
+variable "litellm_image_tag" {
+  type        = string
+  default     = "initial"
+  description = "Immutable ECR image tag for the LiteLLM gateway image."
+}
+
+variable "acm_certificate_arn" {
+  type        = string
+  default     = ""
+  description = "Optional ACM certificate ARN for HTTPS (443) on the ALB with HTTP->HTTPS redirect."
+}
+
+variable "cors_origins" {
+  type        = string
+  default     = "https://rag.example.com"
+  description = "Comma-separated allowed CORS origins for the FastAPI service."
+}
+
+variable "single_nat_gateway" {
+  type        = bool
+  default     = false
+  description = "Set true in dev/staging to save cost; false in prod for Multi-AZ NAT resiliency."
+}
+
+variable "redis_num_cache_clusters" {
+  type        = number
+  default     = 2
+  description = "Number of ElastiCache Redis nodes (2 enables Multi-AZ automatic failover)."
+}

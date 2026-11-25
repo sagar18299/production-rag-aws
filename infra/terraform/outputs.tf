@@ -5,7 +5,12 @@ output "alb_dns_name" {
 
 output "ecr_repository_url" {
   value       = aws_ecr_repository.rag.repository_url
-  description = "Amazon ECR URL for pushing Docker images."
+  description = "Amazon ECR URL for pushing RAG API & Worker Docker images."
+}
+
+output "litellm_ecr_repository_url" {
+  value       = aws_ecr_repository.litellm.repository_url
+  description = "Amazon ECR URL for pushing LiteLLM Gateway Docker images."
 }
 
 output "s3_documents_bucket" {
@@ -25,7 +30,7 @@ output "dynamodb_tables" {
 }
 
 output "redis_endpoint" {
-  value = aws_elasticache_cluster.redis.cache_nodes[0].address
+  value = aws_elasticache_replication_group.redis.primary_endpoint_address
 }
 
 output "cognito_user_pool_id" {

@@ -8,6 +8,14 @@ resource "aws_ecr_repository" "rag" {
   }
 }
 
+resource "aws_ecr_repository" "litellm" {
+  name                 = "${local.name_prefix}-litellm"
+  image_tag_mutability = "IMMUTABLE"
+  image_scanning_configuration {
+    scan_on_push = true
+  }
+}
+
 # --- ECS Fargate Cluster & Internal Service Discovery (for Stateless LiteLLM Gateway) ---
 
 resource "aws_ecs_cluster" "main" {
@@ -71,6 +79,30 @@ resource "aws_lb_listener" "http" {
   load_balancer_arn = aws_lb.alb.arn
   port              = 80
   protocol          = "HTTP"
+
+  default_action {
+    type             = var.acm_certificate_arn != "" ? "redirect" : "forward"
+    target_group_arn = var.acm_certificate_arn == "" ? aws_lb_target_group.api.arn : null
+
+    dynamic "redirect" {
+      for_each = var.acm_certificate_arn != "" ? [1] : []
+      content {
+        port        = "443"
+        protocol    = "HTTPS"
+        status_code = "HTTP_301"
+      }
+    }
+  }
+}
+
+resource "aws_lb_listener" "https" {
+  count             = var.acm_certificate_arn != "" ? 1 : 0
+  load_balancer_arn = aws_lb.alb.arn
+  port              = 443
+  protocol          = "HTTPS"
+  ssl_policy        = "ELBSecurityPolicy-TLS13-1-2-2021-06"
+  certificate_arn   = var.acm_certificate_arn
+
   default_action {
     type             = "forward"
     target_group_arn = aws_lb_target_group.api.arn
@@ -91,11 +123,16 @@ resource "aws_ecs_task_definition" "litellm" {
   container_definitions = jsonencode([
     {
       name      = "litellm"
-      image     = "ghcr.io/berriai/litellm:main-latest"
+      image     = "${aws_ecr_repository.litellm.repository_url}:${var.litellm_image_tag}"
+      command   = ["--config", "/app/config.yaml", "--port", "4000", "--num_workers", "2"]
       essential = true
       portMappings = [{ containerPort = 4000, protocol = "tcp" }]
       environment = [
         { name = "AWS_REGION", value = var.aws_region }
+      ]
+      secrets = [
+        { name = "LLM_GATEWAY_API_KEY", valueFrom = "${aws_secretsmanager_secret.rag_secrets.arn}:LLM_GATEWAY_API_KEY::" },
+        { name = "GROQ_API_KEY", valueFrom = "${aws_secretsmanager_secret.rag_secrets.arn}:GROQ_API_KEY::" }
       ]
       logConfiguration = {
         logDriver = "awslogs"
@@ -133,11 +170,14 @@ locals {
   common_app_env = [
     { name = "APP_ENV", value = var.environment },
     { name = "AWS_REGION", value = var.aws_region },
+    { name = "CORS_ORIGINS", value = var.cors_origins },
+    { name = "API_KEYS_JSON", value = "{}" },
+    { name = "ALLOW_API_KEY_AUTH_IN_PROD", value = "false" },
     { name = "LLM_GATEWAY_MODE", value = "gateway" },
     { name = "LLM_GATEWAY_BASE_URL", value = "http://litellm.${local.name_prefix}.local:4000/v1" },
     { name = "QDRANT_URL", value = var.qdrant_url },
     { name = "EMBEDDING_DIM", value = "1024" },
-    { name = "REDIS_URL", value = "redis://${aws_elasticache_cluster.redis.cache_nodes[0].address}:6379/0" },
+    { name = "REDIS_URL", value = "rediss://${aws_elasticache_replication_group.redis.primary_endpoint_address}:6379/0" },
     { name = "DYNAMODB_MODE", value = "aws" },
     { name = "DYNAMODB_DOCUMENTS_TABLE", value = aws_dynamodb_table.documents.name },
     { name = "DYNAMODB_FEEDBACK_TABLE", value = aws_dynamodb_table.feedback.name },
@@ -147,6 +187,10 @@ locals {
     { name = "COGNITO_USER_POOL_ID", value = aws_cognito_user_pool.rag.id },
     { name = "COGNITO_APP_CLIENT_ID", value = aws_cognito_user_pool_client.rag.id },
     { name = "BEDROCK_GUARDRAIL_ID", value = var.bedrock_guardrail_id },
+  ]
+  common_app_secrets = [
+    { name = "LLM_GATEWAY_API_KEY", valueFrom = "${aws_secretsmanager_secret.rag_secrets.arn}:LLM_GATEWAY_API_KEY::" },
+    { name = "QDRANT_API_KEY", valueFrom = "${aws_secretsmanager_secret.rag_secrets.arn}:QDRANT_API_KEY::" },
   ]
 }
 
@@ -162,10 +206,11 @@ resource "aws_ecs_task_definition" "api" {
   container_definitions = jsonencode([
     {
       name         = "rag-api"
-      image        = "${aws_ecr_repository.rag.repository_url}:latest"
+      image        = "${aws_ecr_repository.rag.repository_url}:${var.app_image_tag}"
       essential    = true
       portMappings = [{ containerPort = 8000, protocol = "tcp" }]
       environment  = local.common_app_env
+      secrets      = local.common_app_secrets
       logConfiguration = {
         logDriver = "awslogs"
         options = {
@@ -235,10 +280,11 @@ resource "aws_ecs_task_definition" "worker" {
   container_definitions = jsonencode([
     {
       name        = "rag-worker"
-      image       = "${aws_ecr_repository.rag.repository_url}:latest"
+      image       = "${aws_ecr_repository.rag.repository_url}:${var.app_image_tag}"
       command     = ["prod-rag-worker"]
       essential   = true
       environment = local.common_app_env
+      secrets     = local.common_app_secrets
       logConfiguration = {
         logDriver = "awslogs"
         options = {
@@ -262,5 +308,34 @@ resource "aws_ecs_service" "worker" {
     subnets          = aws_subnet.private[*].id
     security_groups  = [aws_security_group.ecs_tasks.id]
     assign_public_ip = false
+  }
+}
+
+resource "aws_appautoscaling_target" "worker" {
+  max_capacity       = 6
+  min_capacity       = var.worker_desired_count
+  resource_id        = "service/${aws_ecs_cluster.main.name}/${aws_ecs_service.worker.name}"
+  scalable_dimension = "ecs:service:DesiredCount"
+  service_namespace  = "ecs"
+}
+
+resource "aws_appautoscaling_policy" "worker_sqs" {
+  name               = "${local.name_prefix}-worker-sqs-scaling"
+  policy_type        = "TargetTrackingScaling"
+  resource_id        = aws_appautoscaling_target.worker.resource_id
+  scalable_dimension = aws_appautoscaling_target.worker.scalable_dimension
+  service_namespace  = aws_appautoscaling_target.worker.service_namespace
+
+  target_tracking_scaling_policy_configuration {
+    customized_metric_specification {
+      metric_name = "ApproximateNumberOfMessagesVisible"
+      namespace   = "AWS/SQS"
+      statistic   = "Average"
+      dimensions {
+        name  = "QueueName"
+        value = aws_sqs_queue.ingestion.name
+      }
+    }
+    target_value = 10.0
   }
 }

@@ -7,6 +7,7 @@ Supports two modes:
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import math
 import re
@@ -89,6 +90,7 @@ class LLMGatewayClient:
         self.mode = settings.llm_gateway_mode
         self.circuit_breaker = CircuitBreaker()
         self._client: AsyncOpenAI | None = None
+        self._http_client: httpx.AsyncClient | None = None
         if self.mode == "gateway":
             self._client = AsyncOpenAI(
                 base_url=settings.llm_gateway_base_url,
@@ -96,6 +98,14 @@ class LLMGatewayClient:
                 timeout=settings.llm_timeout_seconds,
                 max_retries=settings.llm_max_retries,
             )
+            self._http_client = httpx.AsyncClient(timeout=settings.llm_timeout_seconds)
+
+    async def aclose(self) -> None:
+        """Close underlying async HTTP clients."""
+        if self._http_client is not None:
+            await self._http_client.aclose()
+        if self._client is not None:
+            await self._client.close()
 
     async def chat_completion(
         self,
@@ -157,20 +167,32 @@ class LLMGatewayClient:
                 yield token + " "
             return
 
-        stream = await self._client.chat.completions.create(
-            model=target_model,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            temperature=temperature,
-            max_tokens=max_tokens,
-            stream=True,
-        )
-        async for event in stream:
-            delta = event.choices[0].delta.content if event.choices else None
-            if delta:
-                yield delta
+        if self.circuit_breaker.is_open:
+            raise UpstreamGatewayError("LLM Gateway circuit breaker is open; try again shortly.")
+
+        try:
+            stream = await self._client.chat.completions.create(
+                model=target_model,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                temperature=temperature,
+                max_tokens=max_tokens,
+                stream=True,
+            )
+            async for event in stream:
+                delta = event.choices[0].delta.content if event.choices else None
+                if delta:
+                    yield delta
+            self.circuit_breaker.record_success()
+        except Exception as exc:
+            self.circuit_breaker.record_failure()
+            logger.error(
+                "LLM gateway streaming call failed",
+                extra={"extra_fields": {"error": str(exc)}},
+            )
+            raise UpstreamGatewayError(f"LLM Gateway streaming call failed: {exc}") from exc
 
     async def embed_texts(self, texts: list[str]) -> list[list[float]]:
         if not texts:
@@ -178,18 +200,37 @@ class LLMGatewayClient:
         if self.mode == "offline" or self._client is None:
             return [deterministic_dense_embedding(t, self.settings.embedding_dim) for t in texts]
 
+        if self.circuit_breaker.is_open:
+            raise UpstreamGatewayError("LLM Gateway circuit breaker is open; try again shortly.")
+
+        client = self._client
+        batch_size = max(self.settings.embedding_batch_size, 1)
+        batches = [texts[i : i + batch_size] for i in range(0, len(texts), batch_size)]
+        semaphore = asyncio.Semaphore(max(self.settings.embedding_max_concurrency, 1))
+
+        async def _embed_batch(batch: list[str]) -> list[list[float]]:
+            async with semaphore:
+                response = await client.embeddings.create(
+                    model=self.settings.llm_embed_model,
+                    input=batch,
+                )
+                return [item.embedding for item in response.data]
+
         try:
-            response = await self._client.embeddings.create(
-                model=self.settings.llm_embed_model,
-                input=texts,
-            )
-            return [item.embedding for item in response.data]
+            if len(batches) == 1:
+                embeddings = await _embed_batch(batches[0])
+            else:
+                batch_results = await asyncio.gather(*(_embed_batch(b) for b in batches))
+                embeddings = [vec for group in batch_results for vec in group]
+            self.circuit_breaker.record_success()
+            return embeddings
         except Exception as exc:
-            logger.warning(
-                "Gateway embedding failed; falling back to local deterministic embedding",
+            self.circuit_breaker.record_failure()
+            logger.error(
+                "LLM gateway embedding call failed",
                 extra={"extra_fields": {"error": str(exc)}},
             )
-            return [deterministic_dense_embedding(t, self.settings.embedding_dim) for t in texts]
+            raise UpstreamGatewayError(f"LLM Gateway embedding call failed: {exc}") from exc
 
     async def rerank(
         self,
@@ -216,12 +257,15 @@ class LLMGatewayClient:
             "documents": documents,
             "top_n": min(top_n, len(documents)),
         }
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.post(url, json=payload, headers=headers)
-            resp.raise_for_status()
-            data: dict[str, Any] = resp.json()
-            results = data.get("results", [])
-            return [(int(item["index"]), float(item["relevance_score"])) for item in results]
+        if self._http_client is not None:
+            resp = await self._http_client.post(url, json=payload, headers=headers, timeout=timeout)
+        else:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                resp = await client.post(url, json=payload, headers=headers)
+        resp.raise_for_status()
+        data: dict[str, Any] = resp.json()
+        results = data.get("results", [])
+        return [(int(item["index"]), float(item["relevance_score"])) for item in results]
 
     async def health_check(self) -> bool:
         if self.mode == "offline":
@@ -230,9 +274,12 @@ class LLMGatewayClient:
         if base.endswith("/v1"):
             base = base[:-3]
         try:
-            async with httpx.AsyncClient(timeout=2.0) as client:
-                resp = await client.get(f"{base}/health/liveliness")
-                return resp.status_code < 500
+            if self._http_client is not None:
+                resp = await self._http_client.get(f"{base}/health/liveliness", timeout=2.0)
+            else:
+                async with httpx.AsyncClient(timeout=2.0) as client:
+                    resp = await client.get(f"{base}/health/liveliness")
+            return resp.status_code < 500
         except Exception:
             return False
 

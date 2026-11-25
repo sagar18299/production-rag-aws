@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 
 from fastapi import APIRouter, Depends
@@ -53,7 +54,7 @@ async def submit_feedback(
         user_id=tenant.user_id,
         **req.model_dump(),
     )
-    container.db.put_feedback(record)
+    await asyncio.to_thread(container.db.put_feedback, record)
     return record
 
 
@@ -63,4 +64,4 @@ async def list_feedback(
     tenant: TenantContext = Depends(get_current_tenant),
     container: AppContainer = Depends(get_container),
 ) -> list[FeedbackRecord]:
-    return container.db.list_feedback(tenant.tenant_id, rating=rating)
+    return await asyncio.to_thread(container.db.list_feedback, tenant.tenant_id, rating=rating)

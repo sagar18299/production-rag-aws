@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from typing import Any
 
@@ -37,6 +38,7 @@ class AppContainer:
     prompts: PromptRegistry
     ingestion: IngestionService
     pipeline: CorrectiveRAGPipeline
+    jwks_client: jwt.PyJWKClient | None = None
 
     @classmethod
     def build(cls, settings: Settings) -> AppContainer:
@@ -58,6 +60,18 @@ class AppContainer:
             db=db,
             prompts=prompts,
         )
+        jwks_client: jwt.PyJWKClient | None = None
+        if settings.cognito_user_pool_id:
+            jwks_url = (
+                f"https://cognito-idp.{settings.cognito_region}.amazonaws.com/"
+                f"{settings.cognito_user_pool_id}/.well-known/jwks.json"
+            )
+            jwks_client = jwt.PyJWKClient(
+                jwks_url,
+                cache_keys=True,
+                max_cached_keys=16,
+                lifespan=3600,
+            )
         return cls(
             settings=settings,
             gateway=gateway,
@@ -69,7 +83,12 @@ class AppContainer:
             prompts=prompts,
             ingestion=ingestion,
             pipeline=pipeline,
+            jwks_client=jwks_client,
         )
+
+    async def aclose(self) -> None:
+        """Close underlying async HTTP/SDK clients cleanly on shutdown."""
+        await self.gateway.aclose()
 
 
 def get_container(request: Request) -> AppContainer:
@@ -77,14 +96,20 @@ def get_container(request: Request) -> AppContainer:
     return container
 
 
-def _decode_cognito_jwt(token: str, settings: Settings) -> TenantContext:
-    """Verify Cognito JWT using JWKS (RS256) and extract tenant_id + cognito:groups roles."""
-    jwks_url = (
-        f"https://cognito-idp.{settings.cognito_region}.amazonaws.com/"
-        f"{settings.cognito_user_pool_id}/.well-known/jwks.json"
-    )
-    jwks_client = jwt.PyJWKClient(jwks_url)
-    signing_key = jwks_client.get_signing_key_from_jwt(token)
+def _decode_cognito_jwt(
+    token: str,
+    settings: Settings,
+    jwks_client: jwt.PyJWKClient | None = None,
+) -> TenantContext:
+    """Verify Cognito JWT using cached JWKS (RS256) and extract tenant_id + cognito:groups roles."""
+    client = jwks_client
+    if client is None:
+        jwks_url = (
+            f"https://cognito-idp.{settings.cognito_region}.amazonaws.com/"
+            f"{settings.cognito_user_pool_id}/.well-known/jwks.json"
+        )
+        client = jwt.PyJWKClient(jwks_url, cache_keys=True, max_cached_keys=16, lifespan=3600)
+    signing_key = client.get_signing_key_from_jwt(token)
     claims: dict[str, Any] = jwt.decode(
         token,
         signing_key.key,
@@ -98,7 +123,7 @@ def _decode_cognito_jwt(token: str, settings: Settings) -> TenantContext:
     return TenantContext(tenant_id=tenant_id, user_id=user_id, roles=roles)
 
 
-def get_current_tenant(
+async def get_current_tenant(
     container: AppContainer = Depends(get_container),
     x_api_key: str | None = Header(default=None, alias="X-API-Key"),
     authorization: str | None = Header(default=None, alias="Authorization"),
@@ -110,7 +135,12 @@ def get_current_tenant(
         token = authorization.split(" ", 1)[1].strip()
         if container.settings.cognito_user_pool_id:
             try:
-                tenant = _decode_cognito_jwt(token, container.settings)
+                tenant = await asyncio.to_thread(
+                    _decode_cognito_jwt,
+                    token,
+                    container.settings,
+                    container.jwks_client,
+                )
             except Exception as exc:
                 raise AuthenticationError(f"Invalid Cognito JWT: {exc}") from exc
 
@@ -131,7 +161,10 @@ def get_current_tenant(
 
     tenant_id_ctx.set(tenant.tenant_id)
 
-    if not container.cache.check_rate_limit(tenant.tenant_id, tenant.user_id):
+    allowed = await asyncio.to_thread(
+        container.cache.check_rate_limit, tenant.tenant_id, tenant.user_id
+    )
+    if not allowed:
         raise RateLimitExceededError("Rate limit exceeded. Please retry after 60 seconds.")
 
     return tenant

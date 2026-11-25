@@ -49,7 +49,7 @@ model_list:
       model: bedrock/amazon.titan-embed-text-v2:0
       aws_region_name: os.environ/AWS_REGION
 
-  # --- Cross-Encoder Reranking (AWS Bedrock Cohere Rerank 3.5) ---
+  # --- Cross-Encoder Reranking (AWS Bedrock Cohere Rerank 3.5 — hosted in us-west-2) ---
   - model_name: rag-rerank
     litellm_params:
       model: bedrock/cohere.rerank-v3-5:0

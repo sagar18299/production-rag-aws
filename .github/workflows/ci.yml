@@ -42,4 +42,4 @@ jobs:
             --min-faithfulness 0.75
 
       - name: Dependency vulnerability audit (pip-audit)
-        run: uv run pip-audit --progress-spinner off || true
+        run: uv run pip-audit --progress-spinner off

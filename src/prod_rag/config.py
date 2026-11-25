@@ -10,6 +10,22 @@ from typing import Any, Literal
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+_DEFAULT_DEV_API_KEYS_JSON = (
+    '{"dev-admin-key":{"tenant_id":"acme","user_id":"admin-1","roles":["admin","engineering","hr"]},'
+    '"dev-eng-key":{"tenant_id":"acme","user_id":"eng-1","roles":["engineering"]},'
+    '"dev-beta-key":{"tenant_id":"beta-corp","user_id":"user-1","roles":["engineering"]}}'
+)
+
+
+def _default_prompts_dir() -> Path:
+    repo_relative = Path(__file__).resolve().parents[2] / "prompts"
+    if repo_relative.exists():
+        return repo_relative
+    cwd_relative = Path.cwd() / "prompts"
+    if cwd_relative.exists():
+        return cwd_relative
+    return Path("/app/prompts")
+
 
 class Settings(BaseSettings):
     """Centralized, validated environment configuration for API, Worker, and Eval CLI."""
@@ -27,18 +43,12 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     api_host: str = "0.0.0.0"
     api_port: int = 8000
-    prompts_dir: Path = Field(
-        default_factory=lambda: Path(__file__).resolve().parents[2] / "prompts"
-    )
+    cors_origins: str = "http://localhost:8501,http://localhost:3000"
+    prompts_dir: Path = Field(default_factory=_default_prompts_dir)
 
     # --- Authentication & Multi-Tenancy ---
-    api_keys_json: str = Field(
-        default=(
-            '{"dev-admin-key":{"tenant_id":"acme","user_id":"admin-1","roles":["admin","engineering","hr"]},'
-            '"dev-eng-key":{"tenant_id":"acme","user_id":"eng-1","roles":["engineering"]},'
-            '"dev-beta-key":{"tenant_id":"beta-corp","user_id":"user-1","roles":["engineering"]}}'
-        )
-    )
+    api_keys_json: str = Field(default=_DEFAULT_DEV_API_KEYS_JSON)
+    allow_api_key_auth_in_prod: bool = False
     cognito_user_pool_id: str = ""
     cognito_app_client_id: str = ""
     cognito_region: str = "us-east-1"
@@ -53,6 +63,8 @@ class Settings(BaseSettings):
     llm_rerank_model: str = "rag-rerank"
     llm_timeout_seconds: float = 30.0
     llm_max_retries: int = 2
+    embedding_batch_size: int = 16
+    embedding_max_concurrency: int = 4
 
     # --- AWS & Bedrock Guardrails ---
     aws_region: str = "us-east-1"
@@ -69,6 +81,9 @@ class Settings(BaseSettings):
     # --- Redis / AWS ElastiCache ---
     redis_url: str = ""
     cache_ttl_seconds: int = 600
+    cache_degraded_ttl_seconds: int = 60
+    cache_abstention_ttl_seconds: int = 30
+    cache_min_grounding_score: float = 0.65
     rate_limit_requests_per_minute: int = 60
 
     # --- AWS DynamoDB (Doc Registry, Feedback, Token Usage) ---
@@ -98,12 +113,25 @@ class Settings(BaseSettings):
     eval_min_faithfulness: float = 0.75
 
     def parsed_api_keys(self) -> dict[str, dict[str, Any]]:
-        """Parse configured API keys JSON mapping key -> tenant/user/roles."""
+        """Parse configured API keys JSON mapping key -> tenant/user/roles.
+
+        Hardcoded default dev keys are strictly disabled when `app_env == "prod"`.
+        """
+        if self.app_env == "prod" and (
+            not self.allow_api_key_auth_in_prod
+            or self.api_keys_json.strip() == _DEFAULT_DEV_API_KEYS_JSON
+        ):
+            return {}
         try:
             data = json.loads(self.api_keys_json)
             return data if isinstance(data, dict) else {}
         except json.JSONDecodeError:
             return {}
+
+    def parsed_cors_origins(self) -> list[str]:
+        """Parse comma-separated CORS origins."""
+        origins = [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+        return origins or ["http://localhost:8501"]
 
 
 @lru_cache

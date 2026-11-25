@@ -7,6 +7,8 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from prod_rag.api.main import create_app
+from prod_rag.config import Settings
 from prod_rag.evaluation.runner import run_evaluation
 
 ADMIN_HEADERS = {"X-API-Key": "dev-admin-key"}
@@ -97,13 +99,20 @@ def test_ingest_dedup_acl_isolation_cache_and_gdpr_delete(client: TestClient) ->
     assert "text/event-stream" in stream_resp.headers["content-type"]
     import json as _json
 
-    streamed_text = "".join(
-        _json.loads(line.removeprefix("data: "))["content"]
+    stream_events = [
+        _json.loads(line.removeprefix("data: "))
         for line in stream_resp.text.splitlines()
         if line.startswith("data: ")
-        and _json.loads(line.removeprefix("data: ")).get("type") == "token"
-    )
+    ]
+    streamed_text = "".join(e["content"] for e in stream_events if e.get("type") == "token")
     assert "25 percent" in streamed_text
+    done_events = [e for e in stream_events if e.get("type") == "done"]
+    assert len(done_events) == 1
+    assert "grounding_score" in done_events[0]
+    assert done_events[0]["abstained"] is False
+
+    # Usage logs are persisted in DynamoDB store for both query and stream
+    assert len(client.app.state.container.db.list_usage("acme")) >= 2  # type: ignore[attr-defined]
 
     # 8. Feedback persists to DynamoDB store
     fb = client.post(
@@ -162,3 +171,165 @@ async def test_golden_dataset_evaluation_gate() -> None:
     assert summary.hit_rate_at_5 >= 0.80
     assert summary.mrr_at_5 >= 0.70
     assert summary.faithfulness >= 0.75
+
+
+def test_prod_mode_rejects_default_dev_api_key() -> None:
+    prod_settings = Settings(
+        app_env="prod",
+        llm_gateway_mode="offline",
+        qdrant_url=":memory:",
+        dynamodb_mode="memory",
+        redis_url="",
+    )
+    app = create_app(prod_settings)
+    with TestClient(app) as prod_client:
+        resp = prod_client.post(
+            "/v1/query",
+            headers=ADMIN_HEADERS,
+            json={"question": "What is our disaster recovery RTO?"},
+        )
+        assert resp.status_code == 401
+
+
+def test_ingest_empty_file_returns_400(client: TestClient) -> None:
+    resp = client.post(
+        "/v1/ingest/file",
+        headers=ADMIN_HEADERS,
+        files={"file": ("empty_scan.txt", b"   \n\t  ", "text/plain")},
+        data={"access_roles": "engineering"},
+    )
+    assert resp.status_code == 400
+    assert resp.json()["title"] == "EMPTY_DOCUMENT"
+
+
+def test_two_phase_session_caching_shared_with_stream_and_user_isolation(
+    client: TestClient,
+) -> None:
+    import json as _json
+
+    r_in = client.post(
+        "/v1/ingest",
+        headers=ADMIN_HEADERS,
+        json={
+            "doc_id": "dr-rto-1",
+            "source": "dr.md",
+            "content": "Disaster recovery RTO is 30 minutes and RPO is 24 hours.",
+            "access_roles": ["engineering"],
+        },
+    )
+    assert r_in.status_code == 200
+
+    # Turn 1 in session s-1 -> populates both Phase 1 & Phase 2 cache
+    q1 = client.post(
+        "/v1/query",
+        headers=ADMIN_HEADERS,
+        json={"question": "What is our disaster recovery RTO?", "session_id": "s-1"},
+    )
+    assert q1.status_code == 200
+    assert q1.json()["abstained"] is False
+    assert q1.json()["metadata"]["cache_hit"] is False
+
+    # Turn 1 in a new session s-2 with different casing/punctuation -> Phase 1 hit!
+    q2 = client.post(
+        "/v1/query",
+        headers=ADMIN_HEADERS,
+        json={"question": "what is our disaster recovery rto", "session_id": "s-2"},
+    )
+    assert q2.status_code == 200
+    assert q2.json()["metadata"]["cache_hit"] is True
+    # History is still appended on cache hits so follow-ups have context
+    s2_history = client.app.state.container.cache.get_history("acme", "s-2")  # type: ignore[attr-defined]
+    assert len(s2_history) == 2
+
+    # Turn 2 in s-1 (non-empty history) -> Phase 2 post-rewrite cache hit!
+    q3 = client.post(
+        "/v1/query",
+        headers=ADMIN_HEADERS,
+        json={"question": "What is our disaster recovery RTO?", "session_id": "s-1"},
+    )
+    assert q3.status_code == 200
+    assert q3.json()["metadata"]["cache_hit"] is True
+
+    # /v1/query/stream shares the exact same Two-Phase cache
+    stream_resp = client.post(
+        "/v1/query/stream",
+        headers=ADMIN_HEADERS,
+        json={"question": "What is our disaster recovery RTO?", "session_id": "s-1"},
+    )
+    assert stream_resp.status_code == 200
+    done_events = [
+        _json.loads(line.removeprefix("data: "))
+        for line in stream_resp.text.splitlines()
+        if line.startswith("data: ")
+        and _json.loads(line.removeprefix("data: ")).get("type") == "done"
+    ]
+    assert len(done_events) == 1
+    assert done_events[0]["cache_hit"] is True
+
+    # Different user_id in same tenant (eng-1 vs admin-1) does NOT share user-isolated cache
+    q_other_user = client.post(
+        "/v1/query",
+        headers=ENG_HEADERS,
+        json={"question": "What is our disaster recovery RTO?", "session_id": "s-eng"},
+    )
+    assert q_other_user.status_code == 200
+    assert q_other_user.json()["metadata"]["cache_hit"] is False
+
+
+def test_negative_cache_and_alias_swap_invalidation(client: TestClient) -> None:
+    # Off-topic question abstains and is negative-cached
+    q_miss = client.post(
+        "/v1/query",
+        headers=ADMIN_HEADERS,
+        json={"question": "What is our Mars colony launch window?", "session_id": "neg-1"},
+    )
+    assert q_miss.status_code == 200
+    assert q_miss.json()["abstained"] is True
+    assert q_miss.json()["metadata"]["cache_hit"] is False
+
+    q_neg_hit = client.post(
+        "/v1/query",
+        headers=ADMIN_HEADERS,
+        json={"question": "What is our Mars colony launch window?", "session_id": "neg-2"},
+    )
+    assert q_neg_hit.status_code == 200
+    assert q_neg_hit.json()["abstained"] is True
+    assert q_neg_hit.json()["metadata"]["cache_hit"] is True
+
+    # Uploading a document covering that topic invalidates the negative cache immediately
+    r_in = client.post(
+        "/v1/ingest",
+        headers=ADMIN_HEADERS,
+        json={
+            "doc_id": "mars-1",
+            "source": "mars.md",
+            "content": "The Mars colony launch window opens in November 2028.",
+            "access_roles": ["engineering"],
+        },
+    )
+    assert r_in.status_code == 200
+
+    q_after_ingest = client.post(
+        "/v1/query",
+        headers=ADMIN_HEADERS,
+        json={"question": "What is our Mars colony launch window?", "session_id": "neg-3"},
+    )
+    assert q_after_ingest.status_code == 200
+    assert q_after_ingest.json()["abstained"] is False
+    assert q_after_ingest.json()["metadata"]["cache_hit"] is False
+    assert "2028" in q_after_ingest.json()["answer"]
+
+    # Zero-downtime alias swap changes collection namespace and misses old collection cache
+    swap = client.post(
+        "/v1/index/alias",
+        headers=ADMIN_HEADERS,
+        json={"alias_name": "docs_active", "target_collection": "docs_v2"},
+    )
+    assert swap.status_code == 200
+    q_after_swap = client.post(
+        "/v1/query",
+        headers=ADMIN_HEADERS,
+        json={"question": "What is our Mars colony launch window?", "session_id": "neg-4"},
+    )
+    assert q_after_swap.status_code == 200
+    assert q_after_swap.json()["metadata"]["cache_hit"] is False

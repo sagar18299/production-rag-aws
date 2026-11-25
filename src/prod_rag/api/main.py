@@ -40,6 +40,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             },
         )
         yield
+        await app.state.container.aclose()
         logger.info("RAG API shutting down")
 
     app = FastAPI(
@@ -48,10 +49,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         lifespan=lifespan,
     )
 
+    origins = cfg.parsed_cors_origins()
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=True,
+        allow_origins=origins,
+        allow_credentials="*" not in origins,
         allow_methods=["*"],
         allow_headers=["*"],
     )

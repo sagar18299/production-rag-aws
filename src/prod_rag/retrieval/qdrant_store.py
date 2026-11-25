@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from qdrant_client import QdrantClient, models
+from qdrant_client.http.exceptions import UnexpectedResponse
 
 from prod_rag.config import Settings
 from prod_rag.logging_config import get_logger
@@ -65,19 +66,31 @@ class QdrantHybridStore:
     def active_collection_name(self) -> str:
         return self._active_collection if self._in_memory else self.alias_name
 
+    @property
+    def target_collection_name(self) -> str:
+        """Physical collection backing the active alias (used for cache isolation on alias swaps)."""
+        return self._active_collection
+
     def ensure_collection(self, collection_name: str) -> None:
         if self.client.collection_exists(collection_name):
             return
-        self.client.create_collection(
-            collection_name=collection_name,
-            vectors_config={
-                self.DENSE_VECTOR_NAME: models.VectorParams(
-                    size=self.embedding_dim,
-                    distance=models.Distance.COSINE,
-                )
-            },
-            sparse_vectors_config={self.SPARSE_VECTOR_NAME: models.SparseVectorParams()},
-        )
+        try:
+            self.client.create_collection(
+                collection_name=collection_name,
+                vectors_config={
+                    self.DENSE_VECTOR_NAME: models.VectorParams(
+                        size=self.embedding_dim,
+                        distance=models.Distance.COSINE,
+                    )
+                },
+                sparse_vectors_config={self.SPARSE_VECTOR_NAME: models.SparseVectorParams()},
+            )
+        except UnexpectedResponse as exc:
+            # Safe when concurrent Uvicorn workers or ECS replicas race on startup
+            if exc.status_code != 409 and "already exists" not in str(exc).lower():
+                raise
+            return
+
         # Create payload indexes for fast ACL & metadata pre-filtering on remote Qdrant
         if not self._in_memory:
             for field in ("tenant_id", "access_roles", "doc_id", "source"):
@@ -97,16 +110,20 @@ class QdrantHybridStore:
             self.alias_name = alias_name
             self._active_collection = target_collection
             return
-        self.client.update_collection_aliases(
-            change_aliases_operations=[
-                models.CreateAliasOperation(
-                    create_alias=models.CreateAlias(
-                        collection_name=target_collection,
-                        alias_name=alias_name,
+        try:
+            self.client.update_collection_aliases(
+                change_aliases_operations=[
+                    models.CreateAliasOperation(
+                        create_alias=models.CreateAlias(
+                            collection_name=target_collection,
+                            alias_name=alias_name,
+                        )
                     )
-                )
-            ]
-        )
+                ]
+            )
+        except UnexpectedResponse as exc:
+            if exc.status_code != 409 and "already exists" not in str(exc).lower():
+                raise
         self.alias_name = alias_name
         self._active_collection = target_collection
 

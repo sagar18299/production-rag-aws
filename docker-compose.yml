@@ -8,11 +8,6 @@ services:
       - "6334:6334"
     volumes:
       - qdrant_data:/qdrant/storage
-    healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://localhost:6333/readyz || exit 1"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
 
   redis:
     image: redis:7-alpine
@@ -30,9 +25,16 @@ services:
     ports:
       - "8001:8000"
     command: ["-jar", "DynamoDBLocal.jar", "-inMemory", "-sharedDb"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s http://localhost:8000 >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
 
   litellm:
-    image: ghcr.io/berriai/litellm:main-latest
+    build:
+      context: .
+      dockerfile: Dockerfile.litellm
     ports:
       - "4000:4000"
     volumes:
@@ -45,6 +47,12 @@ services:
       - GROQ_API_KEY=${GROQ_API_KEY:-}
       - LLM_GATEWAY_API_KEY=${LLM_GATEWAY_API_KEY:-sk-litellm-dev-master-key}
     command: ["--config", "/app/config.yaml", "--port", "4000", "--num_workers", "2"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4000/health/liveliness', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
 
   rag-api:
     build:
@@ -60,15 +68,18 @@ services:
       - QDRANT_URL=http://qdrant:6333
       - EMBEDDING_DIM=${EMBEDDING_DIM:-1024}
       - REDIS_URL=redis://redis:6379/0
-      - DYNAMODB_MODE=memory
+      - DYNAMODB_MODE=${DYNAMODB_MODE:-local}
+      - DYNAMODB_ENDPOINT_URL=http://dynamodb-local:8000
       - AWS_REGION=${AWS_REGION:-us-east-1}
     depends_on:
       qdrant:
-        condition: service_healthy
+        condition: service_started
       redis:
         condition: service_healthy
-      litellm:
+      dynamodb-local:
         condition: service_started
+      litellm:
+        condition: service_healthy
 
   rag-worker:
     build:
@@ -82,15 +93,18 @@ services:
       - LLM_GATEWAY_API_KEY=${LLM_GATEWAY_API_KEY:-sk-litellm-dev-master-key}
       - QDRANT_URL=http://qdrant:6333
       - EMBEDDING_DIM=${EMBEDDING_DIM:-1024}
-      - DYNAMODB_MODE=memory
+      - DYNAMODB_MODE=${DYNAMODB_MODE:-local}
+      - DYNAMODB_ENDPOINT_URL=http://dynamodb-local:8000
       - SQS_INGESTION_QUEUE_URL=${SQS_INGESTION_QUEUE_URL:-}
       - S3_DOCUMENTS_BUCKET=${S3_DOCUMENTS_BUCKET:-}
       - AWS_REGION=${AWS_REGION:-us-east-1}
     depends_on:
       qdrant:
-        condition: service_healthy
-      litellm:
         condition: service_started
+      dynamodb-local:
+        condition: service_started
+      litellm:
+        condition: service_healthy
 
 volumes:
   qdrant_data:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
 from datetime import UTC, datetime
@@ -50,7 +51,7 @@ class IngestionService:
         collection_name: str | None = None,
     ) -> IngestResponse:
         content_hash = compute_sha256(doc.content)
-        existing = self.db.get_document(doc.tenant_id, doc.doc_id)
+        existing = await asyncio.to_thread(self.db.get_document, doc.tenant_id, doc.doc_id)
 
         if existing and existing.status == "INDEXED" and existing.content_sha256 == content_hash:
             return IngestResponse(
@@ -64,23 +65,33 @@ class IngestionService:
 
         # Async S3 -> SQS queue mode for large production uploads
         if async_mode and self.settings.sqs_ingestion_queue_url:
-            return self._enqueue_async_job(doc, content_hash, existing)
+            return await asyncio.to_thread(self._enqueue_async_job, doc, content_hash, existing)
 
         # Replace stale chunks if document content changed
         if existing and existing.status == "INDEXED":
-            self.store.delete_document(doc.tenant_id, doc.doc_id, collection_name=collection_name)
+            await asyncio.to_thread(
+                self.store.delete_document,
+                doc.tenant_id,
+                doc.doc_id,
+                collection_name=collection_name,
+            )
 
         chunks = self.chunker.chunk_document(doc)
         dense_vecs, sparse_vecs = await self.embedder.embed_documents(
             [c.child_text for c in chunks]
         )
-        count = self.store.upsert_chunks(
-            chunks, dense_vecs, sparse_vecs, collection_name=collection_name
+        count = await asyncio.to_thread(
+            self.store.upsert_chunks,
+            chunks,
+            dense_vecs,
+            sparse_vecs,
+            collection_name=collection_name,
         )
 
         next_version = (existing.version + 1) if existing else 1
         target_collection = collection_name or self.store.active_collection_name
-        self.db.put_document(
+        await asyncio.to_thread(
+            self.db.put_document,
             DocumentRecord(
                 doc_id=doc.doc_id,
                 tenant_id=doc.tenant_id,
@@ -92,7 +103,7 @@ class IngestionService:
                 version=next_version,
                 collection=target_collection,
                 updated_at=datetime.now(UTC).isoformat(),
-            )
+            ),
         )
         logger.info(
             "Indexed document incrementally",

@@ -1,0 +1,12 @@
+# LiteLLM Proxy Gateway image packaging litellm_config.yaml for AWS ECS Fargate & Docker Compose
+FROM ghcr.io/berriai/litellm:main-latest
+
+WORKDIR /app
+COPY litellm_config.yaml /app/config.yaml
+
+EXPOSE 4000
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=60s --retries=10 \
+  CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4000/health/liveliness', timeout=3)"
+
+CMD ["--config", "/app/config.yaml", "--port", "4000", "--num_workers", "2"]

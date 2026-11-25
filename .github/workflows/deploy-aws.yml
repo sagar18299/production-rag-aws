@@ -11,8 +11,10 @@ permissions:
 
 env:
   AWS_REGION: us-east-1
-  ECR_REPOSITORY: production-rag-aws
+  ECR_APP_REPOSITORY: production-rag-prod-app
+  ECR_LITELLM_REPOSITORY: production-rag-prod-litellm
   ECS_CLUSTER: production-rag-prod-cluster
+  ECS_LITELLM_SERVICE: production-rag-prod-litellm
   ECS_API_SERVICE: production-rag-prod-api
   ECS_WORKER_SERVICE: production-rag-prod-worker
 
@@ -34,32 +36,54 @@ jobs:
         id: login-ecr
         uses: aws-actions/amazon-ecr-login@v2
 
-      - name: Build Docker image
+      - name: Build Docker images (App + LiteLLM Gateway)
         env:
           ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
           IMAGE_TAG: ${{ github.sha }}
         run: |
-          docker build -t $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG -t $ECR_REGISTRY/$ECR_REPOSITORY:latest .
+          docker build -t $ECR_REGISTRY/$ECR_APP_REPOSITORY:$IMAGE_TAG -f Dockerfile .
+          docker build -t $ECR_REGISTRY/$ECR_LITELLM_REPOSITORY:$IMAGE_TAG -f Dockerfile.litellm .
 
-      - name: Trivy container vulnerability scan
+      - name: Trivy container vulnerability scan (App)
         uses: aquasecurity/trivy-action@0.28.0
         with:
-          image-ref: "${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ github.sha }}"
+          image-ref: "${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_APP_REPOSITORY }}:${{ github.sha }}"
           format: "table"
           exit-code: "1"
           ignore-unfixed: true
           severity: "CRITICAL,HIGH"
 
-      - name: Push image to Amazon ECR
+      - name: Trivy container vulnerability scan (LiteLLM)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: "${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_LITELLM_REPOSITORY }}:${{ github.sha }}"
+          format: "table"
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: "CRITICAL,HIGH"
+
+      - name: Push immutable images to Amazon ECR
         env:
           ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
           IMAGE_TAG: ${{ github.sha }}
         run: |
-          docker push $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
-          docker push $ECR_REGISTRY/$ECR_REPOSITORY:latest
+          docker push $ECR_REGISTRY/$ECR_APP_REPOSITORY:$IMAGE_TAG
+          docker push $ECR_REGISTRY/$ECR_LITELLM_REPOSITORY:$IMAGE_TAG
 
-      - name: Trigger rolling ECS Fargate deployments (API + Worker)
+      - name: Roll out immutable task definitions on ECS Fargate (LiteLLM + API + Worker)
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
         run: |
-          aws ecs update-service --cluster $ECS_CLUSTER --service $ECS_API_SERVICE --force-new-deployment
-          aws ecs update-service --cluster $ECS_CLUSTER --service $ECS_WORKER_SERVICE --force-new-deployment
-          aws ecs wait services-stable --cluster $ECS_CLUSTER --services $ECS_API_SERVICE $ECS_WORKER_SERVICE
+          for pair in \
+            "$ECS_LITELLM_SERVICE:$ECR_LITELLM_REPOSITORY:litellm" \
+            "$ECS_API_SERVICE:$ECR_APP_REPOSITORY:rag-api" \
+            "$ECS_WORKER_SERVICE:$ECR_APP_REPOSITORY:rag-worker"; do
+            IFS=":" read -r SERVICE REPO CONTAINER <<< "$pair"
+            NEW_IMAGE="$ECR_REGISTRY/$REPO:$IMAGE_TAG"
+            TASK_DEF_ARN=$(aws ecs describe-services --cluster "$ECS_CLUSTER" --services "$SERVICE" --query 'services[0].taskDefinition' --output text)
+            NEW_TASK_DEF=$(aws ecs describe-task-definition --task-definition "$TASK_DEF_ARN" --query 'taskDefinition' | jq --arg IMG "$NEW_IMAGE" --arg NAME "$CONTAINER" 'del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy) | .containerDefinitions |= map(if .name == $NAME then .image = $IMG else . end)')
+            NEW_TASK_ARN=$(aws ecs register-task-definition --cli-input-json "$NEW_TASK_DEF" --query 'taskDefinition.taskDefinitionArn' --output text)
+            aws ecs update-service --cluster "$ECS_CLUSTER" --service "$SERVICE" --task-definition "$NEW_TASK_ARN" --force-new-deployment
+          done
+          aws ecs wait services-stable --cluster "$ECS_CLUSTER" --services "$ECS_LITELLM_SERVICE" "$ECS_API_SERVICE" "$ECS_WORKER_SERVICE"

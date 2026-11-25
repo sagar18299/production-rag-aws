@@ -35,6 +35,11 @@ class GuardrailViolationError(RAGError):
     error_code = "GUARDRAIL_VIOLATION"
 
 
+class EmptyDocumentError(RAGError):
+    status_code = 400
+    error_code = "EMPTY_DOCUMENT"
+
+
 class DocumentNotFoundError(RAGError):
     status_code = 404
     error_code = "DOCUMENT_NOT_FOUND"

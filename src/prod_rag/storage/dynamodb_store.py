@@ -60,6 +60,40 @@ class DynamoDBStore:
                 kwargs["aws_access_key_id"] = "local"
                 kwargs["aws_secret_access_key"] = "local"
             self._resource = boto3.resource("dynamodb", **kwargs)
+            if self.mode == "local":
+                self._ensure_local_tables()
+
+    def _ensure_local_tables(self) -> None:
+        """Auto-create DynamoDB tables in dynamodb-local if they do not exist."""
+        if self._resource is None:
+            return
+        table_specs = (
+            (self.settings.dynamodb_documents_table, "doc_id"),
+            (self.settings.dynamodb_feedback_table, "feedback_id"),
+            (self.settings.dynamodb_usage_table, "request_id"),
+        )
+        try:
+            existing = {t.name for t in self._resource.tables.all()}
+            for table_name, sort_key in table_specs:
+                if table_name in existing:
+                    continue
+                self._resource.create_table(
+                    TableName=table_name,
+                    KeySchema=[
+                        {"AttributeName": "tenant_id", "KeyType": "HASH"},
+                        {"AttributeName": sort_key, "KeyType": "RANGE"},
+                    ],
+                    AttributeDefinitions=[
+                        {"AttributeName": "tenant_id", "AttributeType": "S"},
+                        {"AttributeName": sort_key, "AttributeType": "S"},
+                    ],
+                    BillingMode="PAY_PER_REQUEST",
+                )
+        except Exception as exc:
+            logger.warning(
+                "Could not auto-create local DynamoDB tables",
+                extra={"extra_fields": {"error": str(exc)}},
+            )
 
     # --- Document Registry ---
 
@@ -120,6 +154,13 @@ class DynamoDBStore:
             return
         table = self._resource.Table(self.settings.dynamodb_usage_table)
         table.put_item(Item=_to_dynamo(record.model_dump()))
+
+    def list_usage(self, tenant_id: str) -> list[UsageRecord]:
+        if self._resource is None:
+            return [r for r in self._mem_usage if r.tenant_id == tenant_id]
+        table = self._resource.Table(self.settings.dynamodb_usage_table)
+        resp = table.query(KeyConditionExpression=Key("tenant_id").eq(tenant_id))
+        return [UsageRecord(**_from_dynamo(item)) for item in resp.get("Items", [])]
 
     def health_check(self) -> bool:
         if self._resource is None:

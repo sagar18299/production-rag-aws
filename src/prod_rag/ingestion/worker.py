@@ -9,6 +9,7 @@ from typing import Any
 
 import boto3
 
+from prod_rag.cache.redis_cache import RedisStateStore
 from prod_rag.config import Settings, get_settings
 from prod_rag.gateway.llm_client import LLMGatewayClient
 from prod_rag.ingestion.indexer import IngestionService
@@ -28,6 +29,7 @@ async def process_sqs_message(
     settings: Settings,
     ingestion: IngestionService,
     db: DynamoDBStore,
+    cache: RedisStateStore | None = None,
 ) -> None:
     """Download document from S3 (or inline content), ingest into Qdrant, and update DynamoDB."""
     doc_id = str(body["doc_id"])
@@ -39,9 +41,13 @@ async def process_sqs_message(
         if "content" in body:
             text = str(body["content"])
         else:
-            s3 = boto3.client("s3", region_name=settings.aws_region)
-            obj = s3.get_object(Bucket=body["s3_bucket"], Key=body["s3_key"])
-            text = extract_text_from_bytes(source, obj["Body"].read())
+
+            def _fetch_and_extract() -> str:
+                s3 = boto3.client("s3", region_name=settings.aws_region)
+                obj = s3.get_object(Bucket=body["s3_bucket"], Key=body["s3_key"])
+                return extract_text_from_bytes(source, obj["Body"].read())
+
+            text = await asyncio.to_thread(_fetch_and_extract)
 
         raw_doc = RawDocument(
             doc_id=doc_id,
@@ -52,12 +58,15 @@ async def process_sqs_message(
             metadata=dict(body.get("metadata") or {}),
         )
         await ingestion.ingest_document(raw_doc, async_mode=False)
+        if cache is not None:
+            await asyncio.to_thread(cache.invalidate_tenant_cache, tenant_id)
     except Exception as exc:
         logger.error(
             "Worker failed to ingest document; message will retry or move to DLQ",
             extra={"extra_fields": {"doc_id": doc_id, "error": str(exc)}},
         )
-        db.put_document(
+        await asyncio.to_thread(
+            db.put_document,
             DocumentRecord(
                 doc_id=doc_id,
                 tenant_id=tenant_id,
@@ -66,7 +75,7 @@ async def process_sqs_message(
                 access_roles=access_roles,
                 status="FAILED",
                 error_message=str(exc),
-            )
+            ),
         )
         raise
 
@@ -81,6 +90,7 @@ async def run_worker_loop(settings: Settings) -> None:
     store = QdrantHybridStore(settings)
     embedder = HybridEmbedder(gateway)
     db = DynamoDBStore(settings)
+    cache = RedisStateStore(settings)
     ingestion = IngestionService(settings=settings, store=store, embedder=embedder, db=db)
 
     sqs = boto3.client("sqs", region_name=settings.aws_region)
@@ -96,23 +106,30 @@ async def run_worker_loop(settings: Settings) -> None:
         "SQS Ingestion Worker started",
         extra={"extra_fields": {"queue": settings.sqs_ingestion_queue_url}},
     )
-    while not stop_event.is_set():
-        resp = sqs.receive_message(
-            QueueUrl=settings.sqs_ingestion_queue_url,
-            MaxNumberOfMessages=5,
-            WaitTimeSeconds=10,
-        )
-        for msg in resp.get("Messages", []):
-            try:
-                payload = json.loads(msg["Body"])
-                await process_sqs_message(payload, settings=settings, ingestion=ingestion, db=db)
-                sqs.delete_message(
-                    QueueUrl=settings.sqs_ingestion_queue_url,
-                    ReceiptHandle=msg["ReceiptHandle"],
-                )
-            except Exception:
-                # Leave message un-deleted so SQS retries and routes to DLQ after maxReceiveCount
-                continue
+    try:
+        while not stop_event.is_set():
+            resp = await asyncio.to_thread(
+                sqs.receive_message,
+                QueueUrl=settings.sqs_ingestion_queue_url,
+                MaxNumberOfMessages=5,
+                WaitTimeSeconds=10,
+            )
+            for msg in resp.get("Messages", []):
+                try:
+                    payload = json.loads(msg["Body"])
+                    await process_sqs_message(
+                        payload, settings=settings, ingestion=ingestion, db=db, cache=cache
+                    )
+                    await asyncio.to_thread(
+                        sqs.delete_message,
+                        QueueUrl=settings.sqs_ingestion_queue_url,
+                        ReceiptHandle=msg["ReceiptHandle"],
+                    )
+                except Exception:
+                    # Leave message un-deleted so SQS retries and routes to DLQ after maxReceiveCount
+                    continue
+    finally:
+        await gateway.aclose()
 
 
 def main() -> None:

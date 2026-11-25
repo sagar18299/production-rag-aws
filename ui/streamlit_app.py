@@ -32,17 +32,21 @@ with st.sidebar:
     uploaded = st.file_uploader("Upload PDF / MD / TXT / CSV / HTML", type=["pdf", "md", "txt", "csv", "html"])
     roles_input = st.text_input("Allowed Roles (comma-separated)", value="engineering")
     if uploaded and st.button("Ingest File"):
-        with httpx.Client(timeout=30.0) as client:
-            resp = client.post(
-                f"{API_BASE}/v1/ingest/file",
-                headers={"X-API-Key": api_key},
-                files={"file": (uploaded.name, uploaded.getvalue())},
-                data={"access_roles": roles_input},
-            )
-            if resp.status_code == 200:
-                st.success(f"Indexed: {resp.json()}")
-            else:
-                st.error(resp.text)
+        with st.spinner("Extracting, chunking, and embedding document..."):
+            try:
+                with httpx.Client(timeout=180.0) as client:
+                    resp = client.post(
+                        f"{API_BASE}/v1/ingest/file",
+                        headers={"X-API-Key": api_key},
+                        files={"file": (uploaded.name, uploaded.getvalue())},
+                        data={"access_roles": roles_input},
+                    )
+                if resp.status_code == 200:
+                    st.success(f"Indexed: {resp.json()}")
+                else:
+                    st.error(f"Error {resp.status_code}: {resp.text}")
+            except httpx.HTTPError as exc:
+                st.error(f"Ingestion request failed: {exc}")
 
 if "messages" not in st.session_state:
     st.session_state.messages = []
@@ -69,13 +73,17 @@ if question:
         st.markdown(question)
 
     with st.chat_message("assistant"):
-        with httpx.Client(timeout=45.0) as client:
-            resp = client.post(
-                f"{API_BASE}/v1/query",
-                headers={"X-API-Key": api_key},
-                json={"question": question, "session_id": session_id or None, "use_cache": use_cache},
-            )
-        if resp.status_code == 200:
+        resp = None
+        try:
+            with httpx.Client(timeout=60.0) as client:
+                resp = client.post(
+                    f"{API_BASE}/v1/query",
+                    headers={"X-API-Key": api_key},
+                    json={"question": question, "session_id": session_id or None, "use_cache": use_cache},
+                )
+        except httpx.HTTPError as exc:
+            st.error(f"Query request failed: {exc}")
+        if resp is not None and resp.status_code == 200:
             data = resp.json()
             st.markdown(data["answer"])
             m = data["metadata"]
@@ -122,5 +130,5 @@ if question:
                     },
                 )
                 st.toast("Saved negative feedback for Golden Dataset export")
-        else:
+        elif resp is not None:
             st.error(f"Error {resp.status_code}: {resp.text}")
