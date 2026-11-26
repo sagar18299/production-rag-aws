@@ -3,6 +3,16 @@ output "alb_dns_name" {
   description = "Public DNS name of the Application Load Balancer."
 }
 
+output "ui_url" {
+  value       = "http://${aws_lb.alb.dns_name}"
+  description = "Public URL for the Streamlit Console UI."
+}
+
+output "api_docs_url" {
+  value       = "http://${aws_lb.alb.dns_name}/docs"
+  description = "Public Swagger UI URL for the FastAPI backend."
+}
+
 output "ecr_repository_url" {
   value       = aws_ecr_repository.rag.repository_url
   description = "Amazon ECR URL for pushing RAG API & Worker Docker images."
@@ -11,6 +21,11 @@ output "ecr_repository_url" {
 output "litellm_ecr_repository_url" {
   value       = aws_ecr_repository.litellm.repository_url
   description = "Amazon ECR URL for pushing LiteLLM Gateway Docker images."
+}
+
+output "ui_ecr_repository_url" {
+  value       = aws_ecr_repository.ui.repository_url
+  description = "Amazon ECR URL for pushing Streamlit Console UI Docker images."
 }
 
 output "s3_documents_bucket" {
@@ -35,4 +50,25 @@ output "redis_endpoint" {
 
 output "cognito_user_pool_id" {
   value = aws_cognito_user_pool.rag.id
+}
+
+output "cognito_app_client_id" {
+  value = aws_cognito_user_pool_client.rag.id
+}
+
+output "secrets_manager_secret_arn" {
+  value = aws_secretsmanager_secret.rag_secrets.arn
+}
+
+output "ecs_cluster_name" {
+  value = aws_ecs_cluster.main.name
+}
+
+output "ecs_services" {
+  value = {
+    litellm = aws_ecs_service.litellm.name
+    api     = aws_ecs_service.api.name
+    worker  = aws_ecs_service.worker.name
+    ui      = aws_ecs_service.ui.name
+  }
 }

@@ -101,3 +101,15 @@ variable "redis_num_cache_clusters" {
   default     = 2
   description = "Number of ElastiCache Redis nodes (2 enables Multi-AZ automatic failover)."
 }
+
+variable "ui_image_tag" {
+  type        = string
+  default     = "initial"
+  description = "Immutable ECR image tag for the Streamlit Console UI."
+}
+
+variable "ui_desired_count" {
+  type        = number
+  default     = 1
+  description = "Desired number of Streamlit UI ECS tasks."
+}

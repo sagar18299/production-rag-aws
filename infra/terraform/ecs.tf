@@ -3,6 +3,7 @@
 resource "aws_ecr_repository" "rag" {
   name                 = "${local.name_prefix}-app"
   image_tag_mutability = "IMMUTABLE"
+  force_delete         = var.environment != "prod"
   image_scanning_configuration {
     scan_on_push = true
   }
@@ -11,6 +12,16 @@ resource "aws_ecr_repository" "rag" {
 resource "aws_ecr_repository" "litellm" {
   name                 = "${local.name_prefix}-litellm"
   image_tag_mutability = "IMMUTABLE"
+  force_delete         = var.environment != "prod"
+  image_scanning_configuration {
+    scan_on_push = true
+  }
+}
+
+resource "aws_ecr_repository" "ui" {
+  name                 = "${local.name_prefix}-ui"
+  image_tag_mutability = "IMMUTABLE"
+  force_delete         = var.environment != "prod"
   image_scanning_configuration {
     scan_on_push = true
   }
@@ -75,6 +86,28 @@ resource "aws_lb_target_group" "api" {
   }
 }
 
+resource "aws_lb_target_group" "ui" {
+  name        = "${local.name_prefix}-ui-tg"
+  port        = 8501
+  protocol    = "HTTP"
+  target_type = "ip"
+  vpc_id      = aws_vpc.main.id
+
+  stickiness {
+    enabled         = true
+    type            = "lb_cookie"
+    cookie_duration = 86400
+  }
+
+  health_check {
+    path                = "/_stcore/health"
+    healthy_threshold   = 2
+    unhealthy_threshold = 3
+    interval            = 30
+    timeout             = 5
+  }
+}
+
 resource "aws_lb_listener" "http" {
   load_balancer_arn = aws_lb.alb.arn
   port              = 80
@@ -82,7 +115,7 @@ resource "aws_lb_listener" "http" {
 
   default_action {
     type             = var.acm_certificate_arn != "" ? "redirect" : "forward"
-    target_group_arn = var.acm_certificate_arn == "" ? aws_lb_target_group.api.arn : null
+    target_group_arn = var.acm_certificate_arn == "" ? aws_lb_target_group.ui.arn : null
 
     dynamic "redirect" {
       for_each = var.acm_certificate_arn != "" ? [1] : []
@@ -105,7 +138,41 @@ resource "aws_lb_listener" "https" {
 
   default_action {
     type             = "forward"
+    target_group_arn = aws_lb_target_group.ui.arn
+  }
+}
+
+resource "aws_lb_listener_rule" "api_http" {
+  count        = var.acm_certificate_arn == "" ? 1 : 0
+  listener_arn = aws_lb_listener.http.arn
+  priority     = 10
+
+  action {
+    type             = "forward"
     target_group_arn = aws_lb_target_group.api.arn
+  }
+
+  condition {
+    path_pattern {
+      values = ["/v1/*", "/health/*", "/docs", "/openapi.json", "/redoc"]
+    }
+  }
+}
+
+resource "aws_lb_listener_rule" "api_https" {
+  count        = var.acm_certificate_arn != "" ? 1 : 0
+  listener_arn = aws_lb_listener.https[0].arn
+  priority     = 10
+
+  action {
+    type             = "forward"
+    target_group_arn = aws_lb_target_group.api.arn
+  }
+
+  condition {
+    path_pattern {
+      values = ["/v1/*", "/health/*", "/docs", "/openapi.json", "/redoc"]
+    }
   }
 }
 
@@ -116,16 +183,16 @@ resource "aws_ecs_task_definition" "litellm" {
   requires_compatibilities = ["FARGATE"]
   network_mode             = "awsvpc"
   cpu                      = 512
-  memory                   = 1024
+  memory                   = 2048
   execution_role_arn       = aws_iam_role.ecs_execution.arn
   task_role_arn            = aws_iam_role.ecs_task.arn
 
   container_definitions = jsonencode([
     {
-      name      = "litellm"
-      image     = "${aws_ecr_repository.litellm.repository_url}:${var.litellm_image_tag}"
-      command   = ["--config", "/app/config.yaml", "--port", "4000", "--num_workers", "2"]
-      essential = true
+      name         = "litellm"
+      image        = "${aws_ecr_repository.litellm.repository_url}:${var.litellm_image_tag}"
+      command      = ["--config", "/app/config.yaml", "--port", "4000", "--num_workers", "1"]
+      essential    = true
       portMappings = [{ containerPort = 4000, protocol = "tcp" }]
       environment = [
         { name = "AWS_REGION", value = var.aws_region }
@@ -186,6 +253,7 @@ locals {
     { name = "SQS_INGESTION_QUEUE_URL", value = aws_sqs_queue.ingestion.url },
     { name = "COGNITO_USER_POOL_ID", value = aws_cognito_user_pool.rag.id },
     { name = "COGNITO_APP_CLIENT_ID", value = aws_cognito_user_pool_client.rag.id },
+    { name = "COGNITO_REGION", value = var.aws_region },
     { name = "BEDROCK_GUARDRAIL_ID", value = var.bedrock_guardrail_id },
   ]
   common_app_secrets = [
@@ -224,11 +292,14 @@ resource "aws_ecs_task_definition" "api" {
 }
 
 resource "aws_ecs_service" "api" {
-  name            = "${local.name_prefix}-api"
-  cluster         = aws_ecs_cluster.main.id
-  task_definition = aws_ecs_task_definition.api.arn
-  desired_count   = var.api_desired_count
-  launch_type     = "FARGATE"
+  name                              = "${local.name_prefix}-api"
+  cluster                           = aws_ecs_cluster.main.id
+  task_definition                   = aws_ecs_task_definition.api.arn
+  desired_count                     = var.api_desired_count
+  launch_type                       = "FARGATE"
+  health_check_grace_period_seconds = 120
+
+  depends_on = [aws_lb_listener.http]
 
   network_configuration {
     subnets          = aws_subnet.private[*].id
@@ -337,5 +408,63 @@ resource "aws_appautoscaling_policy" "worker_sqs" {
       }
     }
     target_value = 10.0
+  }
+}
+
+# --- Streamlit Console UI Service ---
+
+resource "aws_ecs_task_definition" "ui" {
+  family                   = "${local.name_prefix}-ui"
+  requires_compatibilities = ["FARGATE"]
+  network_mode             = "awsvpc"
+  cpu                      = 512
+  memory                   = 1024
+  execution_role_arn       = aws_iam_role.ecs_execution.arn
+  task_role_arn            = aws_iam_role.ecs_task.arn
+
+  container_definitions = jsonencode([
+    {
+      name         = "rag-ui"
+      image        = "${aws_ecr_repository.ui.repository_url}:${var.ui_image_tag}"
+      essential    = true
+      portMappings = [{ containerPort = 8501, protocol = "tcp" }]
+      environment = [
+        { name = "APP_ENV", value = var.environment },
+        { name = "RAG_API_URL", value = "http://${aws_lb.alb.dns_name}" },
+        { name = "COGNITO_REGION", value = var.aws_region },
+        { name = "COGNITO_APP_CLIENT_ID", value = aws_cognito_user_pool_client.rag.id },
+      ]
+      logConfiguration = {
+        logDriver = "awslogs"
+        options = {
+          awslogs-group         = aws_cloudwatch_log_group.ui.name
+          awslogs-region        = var.aws_region
+          awslogs-stream-prefix = "ui"
+        }
+      }
+    }
+  ])
+}
+
+resource "aws_ecs_service" "ui" {
+  name                              = "${local.name_prefix}-ui"
+  cluster                           = aws_ecs_cluster.main.id
+  task_definition                   = aws_ecs_task_definition.ui.arn
+  desired_count                     = var.ui_desired_count
+  launch_type                       = "FARGATE"
+  health_check_grace_period_seconds = 60
+
+  depends_on = [aws_lb_listener.http]
+
+  network_configuration {
+    subnets          = aws_subnet.private[*].id
+    security_groups  = [aws_security_group.ecs_tasks.id]
+    assign_public_ip = false
+  }
+
+  load_balancer {
+    target_group_arn = aws_lb_target_group.ui.arn
+    container_name   = "rag-ui"
+    container_port   = 8501
   }
 }

@@ -31,8 +31,10 @@ qdrant_storage/
 *.tfstate.*
 *.tfvars
 !terraform.tfvars.example
+!**/*.tfvars.example
 
 # OS / IDE
 .DS_Store
 .vscode/
 .idea/
+infra/terraform/dev.tfvars.example

@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 env:
-  AWS_REGION: us-east-1
+  AWS_REGION: ap-south-1
   ECR_APP_REPOSITORY: production-rag-prod-app
   ECR_LITELLM_REPOSITORY: production-rag-prod-litellm
   ECS_CLUSTER: production-rag-prod-cluster

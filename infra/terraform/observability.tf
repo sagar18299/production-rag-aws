@@ -15,6 +15,11 @@ resource "aws_cloudwatch_log_group" "litellm" {
   retention_in_days = 30
 }
 
+resource "aws_cloudwatch_log_group" "ui" {
+  name              = "/ecs/${local.name_prefix}/ui"
+  retention_in_days = 30
+}
+
 # --- Production SLO Alarms ---
 
 resource "aws_cloudwatch_metric_alarm" "alb_p95_latency" {
