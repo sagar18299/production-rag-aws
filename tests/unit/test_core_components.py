@@ -6,8 +6,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
 import redis
+import yaml
+from openai import RateLimitError
 
 from prod_rag.cache.redis_cache import RedisStateStore, build_tenant_cache_key
 from prod_rag.config import Settings
@@ -325,3 +328,91 @@ def test_meta_conversation_query_detection() -> None:
     assert is_meta_conversation_query("format that as a table") is True
     assert is_meta_conversation_query("summarize our conversation") is True
     assert is_meta_conversation_query("what is await ?") is False
+
+
+@pytest.mark.asyncio
+async def test_gateway_embed_texts_retries_on_rate_limit_429() -> None:
+    settings = Settings(
+        app_env="test",
+        llm_gateway_mode="gateway",
+        embedding_dim=4,
+        embedding_batch_size=2,
+        embedding_max_concurrency=1,
+        embedding_rate_limit_max_retries=3,
+        embedding_rate_limit_base_delay=0.0,
+    )
+    client = LLMGatewayClient(settings)
+    assert client._client is not None
+
+    req = httpx.Request("POST", "http://localhost:4000/v1/embeddings")
+    resp_429 = httpx.Response(429, request=req, headers={"retry-after": "0"})
+    rate_err = RateLimitError("Too many requests", response=resp_429, body=None)
+
+    attempts = 0
+
+    async def _flaky_create(*, model: str, input: list[str]) -> SimpleNamespace:
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 2:
+            raise rate_err
+        return SimpleNamespace(
+            data=[SimpleNamespace(embedding=[1.0, 0.0, 0.0, 0.0]) for _ in input]
+        )
+
+    client._client.embeddings.create = AsyncMock(side_effect=_flaky_create)  # type: ignore[method-assign]
+
+    try:
+        vectors = await client.embed_texts(["chunk-a", "chunk-b"])
+        assert len(vectors) == 2
+        assert attempts == 3
+        assert client.circuit_breaker.is_open is False
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_gateway_embed_texts_raises_after_exhausting_rate_limit_retries() -> None:
+    settings = Settings(
+        app_env="test",
+        llm_gateway_mode="gateway",
+        embedding_dim=4,
+        embedding_batch_size=2,
+        embedding_max_concurrency=1,
+        embedding_rate_limit_max_retries=2,
+        embedding_rate_limit_base_delay=0.0,
+    )
+    client = LLMGatewayClient(settings)
+    assert client._client is not None
+
+    req = httpx.Request("POST", "http://localhost:4000/v1/embeddings")
+    resp_429 = httpx.Response(429, request=req)
+    rate_err = RateLimitError("Too many requests", response=resp_429, body=None)
+    mock_create = AsyncMock(side_effect=rate_err)
+    client._client.embeddings.create = mock_create  # type: ignore[method-assign]
+
+    try:
+        with pytest.raises(UpstreamGatewayError, match="Too many requests"):
+            await client.embed_texts(["chunk-a"])
+        assert mock_create.await_count == 3
+    finally:
+        await client.aclose()
+
+
+def test_litellm_config_has_same_model_rag_embed_fallbacks() -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    cfg = yaml.safe_load((repo_root / "litellm_config.yaml").read_text(encoding="utf-8"))
+    models_by_name = {
+        entry["model_name"]: entry["litellm_params"]["model"] for entry in cfg["model_list"]
+    }
+    primary_model = models_by_name["rag-embed"]
+
+    fallbacks = cfg["router_settings"]["fallbacks"]
+    embed_fallbacks: list[str] = []
+    for item in fallbacks:
+        if "rag-embed" in item:
+            embed_fallbacks = item["rag-embed"]
+            break
+
+    assert len(embed_fallbacks) >= 1
+    for fb_name in embed_fallbacks:
+        assert models_by_name[fb_name] == primary_model

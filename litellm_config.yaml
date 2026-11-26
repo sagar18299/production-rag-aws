@@ -9,21 +9,21 @@ model_list:
   # --- Primary Answer Generation (Strong Reasoning Model) ---
   - model_name: rag-answer
     litellm_params:
-      model: bedrock/us.anthropic.claude-3-5-sonnet-20241022-v2:0
-      aws_region_name: os.environ/AWS_REGION
+      model: bedrock/apac.anthropic.claude-3-5-sonnet-20241022-v2:0
+      aws_region_name: ap-south-1
       max_tokens: 1500
       temperature: 0.1
 
   - model_name: rag-answer-fallback-nova
     litellm_params:
-      model: bedrock/us.amazon.nova-pro-v1:0
-      aws_region_name: os.environ/AWS_REGION
+      model: bedrock/apac.amazon.nova-pro-v1:0
+      aws_region_name: ap-south-1
       max_tokens: 1500
       temperature: 0.1
 
   - model_name: rag-answer-fallback-groq
     litellm_params:
-      model: groq/llama-3.3-70b-versatile
+      model: groq/openai/gpt-oss-120b
       api_key: os.environ/GROQ_API_KEY
       max_tokens: 1500
       temperature: 0.1
@@ -31,23 +31,42 @@ model_list:
   # --- Fast Tiered Routing (Query Rewriting, Multi-Query & CRAG Grading) ---
   - model_name: rag-fast
     litellm_params:
+      model: bedrock/apac.amazon.nova-lite-v1:0
+      aws_region_name: ap-south-1
+      max_tokens: 512
+      temperature: 0.0
+
+  - model_name: rag-fast-fallback-us
+    litellm_params:
       model: bedrock/us.amazon.nova-lite-v1:0
-      aws_region_name: os.environ/AWS_REGION
+      aws_region_name: us-east-1
       max_tokens: 512
       temperature: 0.0
 
   - model_name: rag-fast-fallback-groq
     litellm_params:
-      model: groq/llama-3.1-8b-instant
+      model: groq/openai/gpt-oss-20b
       api_key: os.environ/GROQ_API_KEY
       max_tokens: 512
       temperature: 0.0
 
   # --- Dense Embeddings (AWS Bedrock Titan Text Embeddings v2, 1024-dim) ---
+  # IMPORTANT: Embedding fallbacks MUST use the exact same model (Titan v2) across
+  # secondary AWS regions so the 1024-dim vector space stays identical in Qdrant.
   - model_name: rag-embed
     litellm_params:
       model: bedrock/amazon.titan-embed-text-v2:0
       aws_region_name: os.environ/AWS_REGION
+
+  - model_name: rag-embed-fallback-us-east-1
+    litellm_params:
+      model: bedrock/amazon.titan-embed-text-v2:0
+      aws_region_name: us-east-1
+
+  - model_name: rag-embed-fallback-us-west-2
+    litellm_params:
+      model: bedrock/amazon.titan-embed-text-v2:0
+      aws_region_name: us-west-2
 
   # --- Cross-Encoder Reranking (AWS Bedrock Cohere Rerank 3.5 — hosted in us-west-2) ---
   - model_name: rag-rerank
@@ -57,14 +76,21 @@ model_list:
 
 router_settings:
   routing_strategy: simple-shuffle
-  num_retries: 2
-  retry_after: 1
-  timeout: 30
-  allowed_fails: 3
-  cooldown_time: 60
+  num_retries: 4
+  retry_after: 2
+  timeout: 45
+  allowed_fails: 5
+  cooldown_time: 30
+  retry_policy:
+    RateLimitErrorRetries: 5
+    TimeoutErrorRetries: 2
+    InternalServerErrorRetries: 2
+  allowed_fails_policy:
+    RateLimitErrorAllowedFails: 10
   fallbacks:
     - rag-answer: ["rag-answer-fallback-nova", "rag-answer-fallback-groq"]
-    - rag-fast: ["rag-fast-fallback-groq"]
+    - rag-fast: ["rag-fast-fallback-us", "rag-fast-fallback-groq"]
+    - rag-embed: ["rag-embed-fallback-us-east-1", "rag-embed-fallback-us-west-2"]
 
 general_settings:
   master_key: os.environ/LLM_GATEWAY_API_KEY

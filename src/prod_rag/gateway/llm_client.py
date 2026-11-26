@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import math
+import random
 import re
 import time
 from collections.abc import AsyncIterator
@@ -17,7 +18,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import httpx
-from openai import AsyncOpenAI
+from openai import AsyncOpenAI, RateLimitError
 
 from prod_rag.config import Settings
 from prod_rag.exceptions import UpstreamGatewayError
@@ -207,14 +208,38 @@ class LLMGatewayClient:
         batch_size = max(self.settings.embedding_batch_size, 1)
         batches = [texts[i : i + batch_size] for i in range(0, len(texts), batch_size)]
         semaphore = asyncio.Semaphore(max(self.settings.embedding_max_concurrency, 1))
+        max_rate_limit_retries = max(self.settings.embedding_rate_limit_max_retries, 0)
+        base_delay = max(self.settings.embedding_rate_limit_base_delay, 0.0)
+        batch_delay = max(self.settings.embedding_batch_delay_seconds, 0.0)
 
         async def _embed_batch(batch: list[str]) -> list[list[float]]:
             async with semaphore:
-                response = await client.embeddings.create(
-                    model=self.settings.llm_embed_model,
-                    input=batch,
-                )
-                return [item.embedding for item in response.data]
+                for attempt in range(max_rate_limit_retries + 1):
+                    try:
+                        response = await client.embeddings.create(
+                            model=self.settings.llm_embed_model,
+                            input=batch,
+                        )
+                        if batch_delay > 0 and len(batches) > 1:
+                            await asyncio.sleep(batch_delay)
+                        return [item.embedding for item in response.data]
+                    except Exception as exc:
+                        if not self._is_rate_limit_error(exc) or attempt >= max_rate_limit_retries:
+                            raise
+                        sleep_seconds = self._compute_rate_limit_backoff(exc, attempt, base_delay)
+                        logger.warning(
+                            "LLM gateway embedding batch rate-limited (429); retrying after backoff",
+                            extra={
+                                "extra_fields": {
+                                    "attempt": attempt + 1,
+                                    "max_retries": max_rate_limit_retries,
+                                    "sleep_seconds": round(sleep_seconds, 3),
+                                    "batch_size": len(batch),
+                                }
+                            },
+                        )
+                        await asyncio.sleep(sleep_seconds)
+                raise RuntimeError("Unreachable embedding retry loop exit")
 
         try:
             if len(batches) == 1:
@@ -231,6 +256,26 @@ class LLMGatewayClient:
                 extra={"extra_fields": {"error": str(exc)}},
             )
             raise UpstreamGatewayError(f"LLM Gateway embedding call failed: {exc}") from exc
+
+    @staticmethod
+    def _is_rate_limit_error(exc: Exception) -> bool:
+        return isinstance(exc, RateLimitError) or getattr(exc, "status_code", None) == 429
+
+    @staticmethod
+    def _compute_rate_limit_backoff(exc: Exception, attempt: int, base_delay: float) -> float:
+        retry_after: float | None = None
+        response = getattr(exc, "response", None)
+        if response is not None:
+            raw_header = response.headers.get("retry-after")
+            if raw_header is not None:
+                try:
+                    retry_after = max(float(raw_header), 0.0)
+                except ValueError:
+                    retry_after = None
+        exp_delay = float(min(base_delay * (2**attempt), 30.0))
+        jitter = random.uniform(0.0, exp_delay * 0.25) if exp_delay > 0 else 0.0
+        computed = float(exp_delay + jitter)
+        return float(max(retry_after, computed)) if retry_after is not None else computed
 
     async def rerank(
         self,

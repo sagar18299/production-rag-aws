@@ -61,10 +61,13 @@ class Settings(BaseSettings):
     llm_fast_model: str = "rag-fast"
     llm_embed_model: str = "rag-embed"
     llm_rerank_model: str = "rag-rerank"
-    llm_timeout_seconds: float = 30.0
-    llm_max_retries: int = 2
-    embedding_batch_size: int = 16
-    embedding_max_concurrency: int = 4
+    llm_timeout_seconds: float = 45.0
+    llm_max_retries: int = 3
+    embedding_batch_size: int = 4
+    embedding_max_concurrency: int = 2
+    embedding_rate_limit_max_retries: int = 5
+    embedding_rate_limit_base_delay: float = 1.0
+    embedding_batch_delay_seconds: float = 0.0
 
     # --- AWS & Bedrock Guardrails ---
     aws_region: str = "us-east-1"
