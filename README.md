@@ -1,24 +1,40 @@
 # Production-Grade Enterprise RAG on AWS (`production-rag-aws`)
 
-A complete, production-ready Retrieval-Augmented Generation (RAG) system engineered for **AWS ECS Fargate** with **Amazon Bedrock**, **Stateless LiteLLM Proxy Gateway**, **Qdrant Hybrid Search**, **LangGraph Corrective RAG (CRAG)**, **Amazon DynamoDB**, **Amazon ElastiCache Redis**, **SQS Async Ingestion**, **Cognito JWT + WAF**, and **CI Evaluation Quality Gates**.
+A complete, production-hardened Retrieval-Augmented Generation (RAG) platform engineered for **AWS ECS Fargate** with **Amazon Bedrock**, **Stateless LiteLLM Proxy Gateway**, **Qdrant Hybrid Search**, **LangGraph Corrective RAG (CRAG)**, **Amazon DynamoDB**, **Amazon ElastiCache Redis**, **SQS Async Ingestion**, **Cognito RS256 JWT + AWS WAFv2**, **Terraform IaC**, and **CI RAG Evaluation Quality Gates**.
+
+![Production RAG AWS Architecture](docs/aws-architecture.png)
+
+---
+
+## Production Problems Solved
+
+| Production Failure Mode | Engineering Solution Built |
+| --- | --- |
+| **Poor Recall & Lost Context** | Parent-Child (Small-to-Big) chunking with SHA-256 deterministic UUIDs; Qdrant Hybrid Search (1024-dim Titan v2 Dense + BM25 Sparse fused via RRF); Cohere Rerank 3.5 / Amazon Rerank v1 with circuit-breaker fallback. |
+| **Hallucinations & Weak Follow-Ups** | LangGraph Corrective RAG (CRAG): history-aware query rewrite → hybrid retrieve → rerank → relevance grading → retry loop → inline-cited answer or clean abstention, plus meta-conversation detection and SSE streaming. |
+| **Cross-Tenant / Cross-Role Leaks** | Amazon Cognito RS256 JWT + RBAC; mandatory `tenant_id` & `access_roles` vector ACL filters; versioned, user- and role-scoped Redis cache keys (`rag:cache:{tenant_id}:v{namespace_version}:{user_id}:{role_sig}:{q_hash}`). |
+| **Prompt Injection & PII Exposure** | Input regex prompt-injection blocking, automated PII redaction (email, SSN, phone, AWS keys), optional AWS Bedrock Guardrails API, and output grounding verification. |
+| **Vendor Lock-In, Throttling & Static Keys** | Stateless LiteLLM Proxy routing logical aliases (`rag-answer`, `rag-fast`, `rag-embed`, `rag-rerank`) to AWS Bedrock (Claude Sonnet 4.5, Nova Pro/Lite, Titan v2, Cohere Rerank) via keyless ECS IAM Task Roles over VPC PrivateLink, with multi-region & Groq failover. |
+| **Heavy RDS Ops, Slow Uploads & Re-Index Downtime** | On-Demand DynamoDB (Document Registry, `👍/👎` Feedback, Token Usage Logs), async `S3 → SQS (+ DLQ) → ECS Worker` ingestion, GDPR hard delete with instant cache invalidation, and atomic zero-downtime Qdrant alias swaps. |
+| **Silent Prompt/Retrieval Regressions** | GitHub Actions CI runs `ruff`, `mypy`, `pytest`, `pip-audit`, Trivy container scans, keyless GitHub OIDC deploys, and enforces `HitRate@5 ≥ 0.80`, `MRR@5 ≥ 0.70`, and `Faithfulness ≥ 0.75`. |
 
 ---
 
 ## Architecture Highlights
 
-- **LLM Gateway (`litellm_config.yaml`):** Stateless LiteLLM Proxy routing logical model aliases (`rag-answer`, `rag-fast`, `rag-embed`, `rag-rerank`) to **AWS Bedrock** (Claude 3.5 Sonnet / Amazon Nova Pro & Lite / Titan Text Embeddings v2 / Cohere Rerank 3.5) with automatic failover to **Groq**, zero static AWS keys (uses ECS IAM Task Role), and PrivateLink VPC routing.
-- **Hybrid Retrieval + Zero-Downtime Re-Indexing:** Parent-Child (Small-to-Big) chunking with SHA-256 idempotency, Qdrant Dense + Sparse (BM25) search fused via **Reciprocal Rank Fusion (RRF)**, Cross-Encoder reranking with circuit-breaker fallback, mandatory `tenant_id` + `access_roles` ACL payload filtering, and atomic collection alias swaps (`POST /v1/index/alias`).
-- **Corrective RAG (LangGraph):** History-aware query rewriting (`rag-fast`) -> hybrid search -> rerank -> relevance grading -> retry loop -> grounded citation generation (`rag-answer`) with clean abstention.
-- **Guardrails & Multi-Tenancy:** Prompt injection detection, PII redaction, optional **AWS Bedrock Guardrails**, Cognito RS256 JWT / API-Key auth, and **tenant-and-role-scoped Redis caching** (`rag:cache:{tenant}:{role_hash}:{query_hash}`).
-- **Serverless Operational Store (Amazon DynamoDB):** Replaces RDS Postgres with On-Demand DynamoDB tables (over a free VPC Gateway Endpoint) for **Document Registry / Ingestion Status**, **User Feedback (`👍/👎`)**, and **Per-Request Token Usage Logs**.
-- **Async Ingestion Pipeline:** `S3 -> SQS (+ DLQ) -> ECS Ingestion Worker` for large uploads, plus synchronous mode for instant local dev.
-- **CI Quality Gate:** GitHub Actions runs `ruff`, `mypy`, `pytest`, `pip-audit`, Trivy container scanning, and enforces `HitRate@5 >= 0.80`, `MRR@5 >= 0.70`, and `Faithfulness >= 0.75` against `evals/golden_dataset.json`.
+- **Stateless LLM Gateway (`litellm_config.yaml`):** Routes logical aliases (`rag-answer`, `rag-fast`, `rag-embed`, `rag-rerank`) to **AWS Bedrock** (Claude Sonnet 4.5 / Amazon Nova Pro & Lite / Titan Text Embeddings v2 / Cohere Rerank 3.5) with automatic cross-region and **Groq** failover, zero static AWS keys (ECS IAM Task Role), and VPC PrivateLink routing.
+- **Hybrid Retrieval & Zero-Downtime Re-Indexing:** Multi-format loaders (`PDF`, `MD`, `TXT`, `CSV`, `HTML`), Parent-Child chunking with SHA-256 idempotency, Qdrant Dense + Sparse (BM25) search fused via **RRF**, Cross-Encoder reranking, mandatory `tenant_id` + `access_roles` ACL payload filtering, and atomic alias swaps (`POST /v1/index/alias`).
+- **Corrective RAG (LangGraph):** `rewrite → retrieve_and_rerank → grade → retry/generate` state machine with versioned YAML prompts (`prompts/*.yaml`), meta-conversation handling, inline citations, grounding score, clean abstention, and real-time SSE streaming.
+- **Guardrails & Multi-Tenancy:** Prompt-injection detection, PII redaction, optional **AWS Bedrock Guardrails**, Cognito RS256 JWT / API-Key dev auth, and versioned tenant/user/role-scoped Redis caching (`rag:cache:{tenant_id}:v{namespace_version}:{user_id}:{role_sig}:{q_hash}`).
+- **Serverless Operational Store (Amazon DynamoDB):** On-Demand DynamoDB tables (over a free VPC Gateway Endpoint) for **Document Registry**, **User Feedback (`👍/👎`)**, and **Per-Request Token Usage Logs**.
+- **Async Ingestion Pipeline:** `S3 → SQS (+ DLQ) → ECS Ingestion Worker` for scalable async processing, plus synchronous mode for instant local dev.
+- **Interactive Console (`ui/streamlit_app.py`):** Cognito Sign-In + Multi-Tenant ACL Simulator (*Acme Admin*, *Acme Engineer*, *Beta Corp*), file upload with role tags, citations expander, and latency/grounding telemetry.
 
 ---
 
 ## Quick Start (Zero API Keys Required!)
 
-By default, `LLM_GATEWAY_MODE=offline`, `QDRANT_URL=:memory:`, and `DYNAMODB_MODE=memory` let you run the entire API, tests, and evaluation suite immediately with zero external dependencies:
+By default, `LLM_GATEWAY_MODE=offline`, `QDRANT_URL=:memory:`, and `DYNAMODB_MODE=memory` let you run the entire API, test suite, and RAG evaluation gate locally with zero external dependencies:
 
 ```bash
 # 1. Install dependencies
@@ -53,7 +69,24 @@ docker compose up --build -d
 
 ---
 
-## API Examples
+## API Reference
+
+| Method & Endpoint | Description | Auth / Scope |
+| --- | --- | --- |
+| `POST /v1/ingest` | Ingest raw text/JSON document (sync or async SQS mode) | Tenant JWT / API Key |
+| `POST /v1/ingest/file` | Upload & ingest `PDF`, `MD`, `TXT`, `CSV`, or `HTML` with `access_roles` | Tenant JWT / API Key |
+| `GET /v1/documents` | List tenant documents and ingestion statuses from DynamoDB | Tenant JWT / API Key |
+| `GET /v1/documents/{doc_id}` | Fetch ingestion status for a specific document | Tenant JWT / API Key |
+| `DELETE /v1/documents/{doc_id}` | GDPR hard delete (vectors + DynamoDB) with instant tenant cache bust | Tenant JWT / API Key |
+| `POST /v1/index/alias` | Atomically swap Qdrant collection alias for zero-downtime re-indexing | Admin RBAC only |
+| `POST /v1/query` | Run LangGraph CRAG pipeline returning cited answer, grounding & telemetry | Tenant JWT / API Key |
+| `POST /v1/query/stream` | Stream answer tokens in real time via Server-Sent Events (SSE) | Tenant JWT / API Key |
+| `POST /v1/feedback` | Record user `👍/👎` feedback in DynamoDB | Tenant JWT / API Key |
+| `GET /v1/feedback` | Query tenant feedback records (optional `rating` filter) | Tenant JWT / API Key |
+| `GET /health/live` | Liveness probe for ALB / ECS | Public |
+| `GET /health/ready` | Deep readiness probe (Qdrant, Redis, DynamoDB, LLM Gateway, prompt versions) | Public |
+
+### Quick `curl` Examples
 
 ```bash
 # Ingest a role-restricted document
@@ -86,14 +119,49 @@ curl -X DELETE http://localhost:8000/v1/documents/runbook-1 \
 
 ---
 
+## Load Testing (p95 Latency SLOs & Autoscaling)
+
+```bash
+uv sync --extra load
+uv run locust -f load_tests/locustfile.py --host http://localhost:8000
+```
+
+---
+
+## Repository Structure
+
+```text
+├── src/prod_rag/
+│   ├── api/            # FastAPI app, Cognito/API-Key deps, routes (query, ingest, health)
+│   ├── cache/          # Tenant/user/role-scoped Redis cache, chat history, rate limiting
+│   ├── evaluation/     # Golden-dataset RAG metrics (HitRate@5, MRR@5, Faithfulness)
+│   ├── gateway/        # OpenAI-compatible LiteLLM client + offline dev fallback
+│   ├── guardrails/     # Prompt-injection detection, PII redaction, Bedrock & output guards
+│   ├── ingestion/      # Multi-format loaders, Parent-Child chunker, indexer, SQS worker
+│   ├── prompts/        # Versioned YAML prompt registry
+│   ├── retrieval/      # Dense+Sparse embedder, Qdrant hybrid store, query rewrite, reranker
+│   ├── storage/        # On-Demand DynamoDB store (documents, feedback, token usage)
+│   └── workflow/       # LangGraph Corrective RAG (CRAG) state machine
+├── prompts/            # Externalized YAML prompt templates (v1)
+├── ui/                 # Streamlit Console & Multi-Tenant ACL Simulator
+├── evals/              # Golden dataset & sample documents for CI quality gate
+├── load_tests/         # Locust load testing suite
+├── infra/terraform/    # AWS VPC, ECS Fargate, ALB+WAFv2, DynamoDB, ElastiCache, CloudWatch
+├── docs/               # AWS architecture diagram & technical showcase assets
+└── .github/workflows/  # CI quality/eval gate + keyless GitHub OIDC AWS CD
+```
+
+---
+
 ## Deploying to AWS (Terraform + GitHub OIDC)
 
-1. Enable model access in the **Amazon Bedrock** console (`us-east-1`) for Claude 3.5 Sonnet, Amazon Nova Pro/Lite, Titan Text Embeddings v2, and Cohere Rerank 3.5.
+1. Enable model access in the **Amazon Bedrock** console (primary region **`ap-south-1`** for Claude Sonnet 4.5, Amazon Nova Pro/Lite, and Titan Text Embeddings v2; plus **`us-east-1`** / **`us-west-2`** for cross-region fallback and Cohere Rerank 3.5 / Amazon Rerank v1).
 2. Provision AWS infrastructure:
    ```bash
    cd infra/terraform
+   cp dev.tfvars.example dev.tfvars   # Set your Qdrant Cloud cluster URL
    terraform init
-   terraform plan -var="qdrant_url=https://YOUR-CLUSTER.cloud.qdrant.io:6333"
-   terraform apply -var="qdrant_url=https://YOUR-CLUSTER.cloud.qdrant.io:6333"
+   terraform plan -var-file="dev.tfvars"
+   terraform apply -var-file="dev.tfvars"
    ```
-3. Set the GitHub repository variable `AWS_DEPLOY_ROLE_ARN` (IAM role trusting GitHub OIDC) so `.github/workflows/deploy-aws.yml` builds, Trivy-scans, pushes to ECR, and rolls out ECS Fargate automatically on every push to `main`.
+3. Set the GitHub repository variable `AWS_DEPLOY_ROLE_ARN` (IAM role trusting GitHub OIDC) so `.github/workflows/deploy-aws.yml` builds, Trivy-scans, pushes immutable images to ECR, and rolls out ECS Fargate automatically on every push to `main`.

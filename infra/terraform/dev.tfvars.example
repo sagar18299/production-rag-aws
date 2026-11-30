@@ -1,0 +1,14 @@
+project_name               = "production-rag"
+environment                = "dev"
+aws_region                 = "ap-south-1"
+single_nat_gateway         = true
+redis_node_type            = "cache.t4g.micro"
+redis_num_cache_clusters   = 1
+api_desired_count          = 1
+api_max_count              = 4
+worker_desired_count       = 1
+enable_waf                 = false
+enable_bedrock_privatelink = false
+cors_origins               = "http://localhost:8501"
+# Replace with your Qdrant Cloud cluster URL (recommended region: AWS ap-south-1)
+qdrant_url                 = "https://YOUR-CLUSTER-ID.ap-south-1-0.aws.cloud.qdrant.io:6333"

@@ -37,4 +37,6 @@ qdrant_storage/
 .DS_Store
 .vscode/
 .idea/
-infra/terraform/dev.tfvars.example
+
+# Local social media showcase drafts
+docs/media/
