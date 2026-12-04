@@ -682,9 +682,7 @@ class CorrectiveRAGPipeline:
                 request_id=req_id,
                 tenant_id=tenant.tenant_id,
                 user_id=tenant.user_id,
-                model_id=str(
-                    cached_meta.get("model_answer", self.settings.llm_answer_model)
-                ),
+                model_id=str(cached_meta.get("model_answer", self.settings.llm_answer_model)),
                 prompt_tokens=0,
                 completion_tokens=0,
                 latency_ms=latency_ms,
@@ -946,9 +944,9 @@ class CorrectiveRAGPipeline:
                 grade_ms=retrieval_state.get("grade_ms", 0.0),
                 ttft_ms=stream_ttft_ms,
             )
-            stream_abstention_reason: Literal["no_chunks", "grade_failed", "output_guard"] | None = (
-                "output_guard" if checked.abstained else None
-            )
+            stream_abstention_reason: (
+                Literal["no_chunks", "grade_failed", "output_guard"] | None
+            ) = "output_guard" if checked.abstained else None
 
             if can_post_cache:
                 ttl = self._select_cache_ttl(
