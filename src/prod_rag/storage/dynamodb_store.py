@@ -162,6 +162,10 @@ class DynamoDBStore:
         resp = table.query(KeyConditionExpression=Key("tenant_id").eq(tenant_id))
         return [UsageRecord(**_from_dynamo(item)) for item in resp.get("Items", [])]
 
+    def list_abstentions(self, tenant_id: str) -> list[UsageRecord]:
+        """Return abstained query records for corpus-gap analysis and golden-dataset export."""
+        return [r for r in self.list_usage(tenant_id) if r.abstained]
+
     def health_check(self) -> bool:
         if self._resource is None:
             return True

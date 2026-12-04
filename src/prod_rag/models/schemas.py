@@ -112,6 +112,16 @@ class QueryRequest(BaseModel):
     use_cache: bool = True
 
 
+class StageTimings(BaseModel):
+    """Per-stage latency breakdown in milliseconds for CRAG observability."""
+
+    rewrite_ms: float = 0.0
+    retrieve_ms: float = 0.0
+    rerank_ms: float = 0.0
+    grade_ms: float = 0.0
+    ttft_ms: float | None = None
+
+
 class QueryMetadata(BaseModel):
     """Observability and audit metadata returned with every RAG response."""
 
@@ -123,8 +133,10 @@ class QueryMetadata(BaseModel):
     cache_hit: bool = False
     crag_retries: int = 0
     reranker_used: bool = True
+    grader_skipped: bool = False
     rewritten_query: str = ""
     latency_ms: float = 0.0
+    stage_timings: StageTimings = Field(default_factory=StageTimings)
     prompt_tokens: int = 0
     completion_tokens: int = 0
 
@@ -156,7 +168,7 @@ class FeedbackRecord(FeedbackRequest):
 
 
 class UsageRecord(BaseModel):
-    """Per-request token usage & latency log persisted to DynamoDB."""
+    """Per-request token usage, latency, and optional abstention audit log persisted to DynamoDB."""
 
     request_id: str
     tenant_id: str
@@ -166,6 +178,11 @@ class UsageRecord(BaseModel):
     completion_tokens: int
     latency_ms: float
     cache_hit: bool = False
+    abstained: bool = False
+    crag_retries: int = 0
+    abstention_reason: Literal["no_chunks", "grade_failed", "output_guard"] | None = None
+    abstained_question: str | None = None
+    rewritten_query: str | None = None
     created_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
 
 

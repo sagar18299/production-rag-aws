@@ -53,6 +53,7 @@ async def run_evaluation(
     ndcg_scores: list[float] = []
     faith_scores: list[float] = []
     rel_scores: list[float] = []
+    abstained_count = 0
 
     for case in dataset:
         question = str(case["question"])
@@ -63,6 +64,8 @@ async def run_evaluation(
             QueryRequest(question=question, use_cache=False),
             tenant=tenant,
         )
+        if resp.abstained:
+            abstained_count += 1
         retrieved_ids = [c.doc_id for c in resp.citations]
         ctx_texts = [c.excerpt for c in resp.citations]
 
@@ -84,6 +87,7 @@ async def run_evaluation(
         ndcg_at_5=round(sum(ndcg_scores) / n, 4),
         faithfulness=round(sum(faith_scores) / n, 4),
         relevancy=round(sum(rel_scores) / n, 4),
+        abstention_rate=round(abstained_count / n, 4),
     )
 
 
@@ -99,6 +103,33 @@ def export_negative_feedback_to_golden(db: DynamoDBStore, tenant_id: str, output
         }
         for r in records
     ]
+    output_path.write_text(json.dumps(exported, indent=2), encoding="utf-8")
+    return len(exported)
+
+
+def export_abstentions_to_golden(db: DynamoDBStore, tenant_id: str, output_path: Path) -> int:
+    """Export deduplicated abstained queries from DynamoDB into golden-dataset JSON for corpus-gap review."""
+    records = db.list_abstentions(tenant_id)
+    seen: set[tuple[str, str]] = set()
+    exported: list[dict[str, Any]] = []
+    for r in records:
+        question = (r.abstained_question or "").strip()
+        rewritten = (r.rewritten_query or "").strip()
+        if not question:
+            continue
+        key = (question.lower(), rewritten.lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        exported.append(
+            {
+                "question": question,
+                "rewritten_query": rewritten,
+                "expected_doc_ids": [],
+                "reference_answer": f"TODO_CORPUS_GAP (reason: {r.abstention_reason or 'unknown'}, retries: {r.crag_retries})",
+                "source_request_id": r.request_id,
+            }
+        )
     output_path.write_text(json.dumps(exported, indent=2), encoding="utf-8")
     return len(exported)
 

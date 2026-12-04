@@ -108,6 +108,7 @@ class Settings(BaseSettings):
     retrieval_top_k: int = 15
     rerank_top_n: int = 5
     rerank_timeout_seconds: float = 1.5
+    rerank_skip_grade_threshold: float | None = None
     max_crag_retries: int = 1
 
     # --- CI Evaluation Quality Gate Thresholds ---

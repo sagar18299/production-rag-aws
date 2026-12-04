@@ -9,7 +9,7 @@ import re
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Any, TypedDict
+from typing import Any, Literal, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
@@ -29,6 +29,7 @@ from prod_rag.models.schemas import (
     QueryRequest,
     QueryResponse,
     RetrievedChunk,
+    StageTimings,
     TenantContext,
     UsageRecord,
 )
@@ -70,15 +71,21 @@ class RAGState(TypedDict, total=False):
     attempt: int
     retrieved_chunks: list[RetrievedChunk]
     reranker_used: bool
+    grader_skipped: bool
     docs_relevant: bool
     answer: str
     abstained: bool
+    abstention_reason: Literal["no_chunks", "grade_failed", "output_guard"] | None
     grounding_score: float
     citations: list[Citation]
     model_used: str
     prompt_version: str
     prompt_tokens: int
     completion_tokens: int
+    rewrite_ms: float
+    retrieve_ms: float
+    rerank_ms: float
+    grade_ms: float
 
 
 def _format_context(chunks: list[RetrievedChunk]) -> str:
@@ -158,15 +165,21 @@ class CorrectiveRAGPipeline:
         attempt = state.get("attempt", 0)
         if attempt == 0 and state.get("rewritten_query"):
             return {"rewritten_query": state["rewritten_query"]}
+        t0 = time.perf_counter()
         rewritten = await self.query_transformer.rewrite(
             state["sanitized_question"],
             state.get("history", []),
             attempt=attempt,
         )
-        return {"rewritten_query": rewritten}
+        elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
+        return {
+            "rewritten_query": rewritten,
+            "rewrite_ms": round(state.get("rewrite_ms", 0.0) + elapsed_ms, 2),
+        }
 
     async def _node_retrieve_and_rerank(self, state: RAGState) -> dict[str, Any]:
         query = state["rewritten_query"]
+        t_ret = time.perf_counter()
         dense_vec, sparse_vec = await self.embedder.embed_query(query)
         candidates = await asyncio.to_thread(
             self.store.hybrid_search,
@@ -176,19 +189,48 @@ class CorrectiveRAGPipeline:
             top_k=state.get("top_k", self.settings.retrieval_top_k),
             source_filter=state.get("source_filter"),
         )
+        retrieve_ms = round((time.perf_counter() - t_ret) * 1000, 2)
+
+        t_rerank = time.perf_counter()
         reranked, reranker_used = await self.reranker.rerank(
             query=query,
             chunks=candidates,
             top_n=self.settings.rerank_top_n,
         )
-        return {"retrieved_chunks": reranked, "reranker_used": reranker_used}
+        rerank_ms = round((time.perf_counter() - t_rerank) * 1000, 2)
+        return {
+            "retrieved_chunks": reranked,
+            "reranker_used": reranker_used,
+            "retrieve_ms": round(state.get("retrieve_ms", 0.0) + retrieve_ms, 2),
+            "rerank_ms": round(state.get("rerank_ms", 0.0) + rerank_ms, 2),
+        }
 
     async def _node_grade(self, state: RAGState) -> dict[str, Any]:
         chunks = state.get("retrieved_chunks", [])
         attempt = state.get("attempt", 0)
         if not chunks:
-            return {"docs_relevant": False, "attempt": attempt + 1}
+            return {
+                "docs_relevant": False,
+                "attempt": attempt + 1,
+                "grader_skipped": False,
+                "abstention_reason": "no_chunks",
+            }
 
+        threshold = self.settings.rerank_skip_grade_threshold
+        top_rerank = chunks[0].rerank_score
+        if (
+            threshold is not None
+            and state.get("reranker_used", False)
+            and top_rerank is not None
+            and top_rerank >= threshold
+        ):
+            return {
+                "docs_relevant": True,
+                "grader_skipped": True,
+                "abstention_reason": None,
+            }
+
+        t_grade = time.perf_counter()
         tpl = self.prompts.get("doc_grader")
         context = _format_context(chunks[:3])
         res = await self.gateway.chat_completion(
@@ -198,6 +240,7 @@ class CorrectiveRAGPipeline:
             temperature=0.0,
             max_tokens=150,
         )
+        grade_ms = round((time.perf_counter() - t_grade) * 1000, 2)
         relevant = True
         try:
             parsed = json.loads(res.content)
@@ -208,6 +251,9 @@ class CorrectiveRAGPipeline:
         return {
             "docs_relevant": relevant,
             "attempt": attempt + (0 if relevant else 1),
+            "grader_skipped": False,
+            "abstention_reason": None if relevant else "grade_failed",
+            "grade_ms": round(state.get("grade_ms", 0.0) + grade_ms, 2),
             "prompt_tokens": state.get("prompt_tokens", 0) + res.prompt_tokens,
             "completion_tokens": state.get("completion_tokens", 0) + res.completion_tokens,
         }
@@ -241,6 +287,7 @@ class CorrectiveRAGPipeline:
             return {
                 "answer": "I do not have enough information in the provided documents to answer that.",
                 "abstained": True,
+                "abstention_reason": "no_chunks" if not chunks else "grade_failed",
                 "grounding_score": 1.0,
                 "citations": [],
                 "model_used": self.settings.llm_answer_model,
@@ -260,6 +307,7 @@ class CorrectiveRAGPipeline:
         return {
             "answer": checked.answer,
             "abstained": checked.abstained,
+            "abstention_reason": "output_guard" if checked.abstained else None,
             "grounding_score": checked.grounding_score,
             "citations": [] if checked.abstained else citations,
             "model_used": res.model,
@@ -336,6 +384,39 @@ class CorrectiveRAGPipeline:
                 **scope,
             )
 
+    @staticmethod
+    def _log_query_telemetry(
+        *,
+        endpoint: Literal["query", "stream"],
+        abstained: bool,
+        abstention_reason: str | None,
+        crag_retries: int,
+        reranker_used: bool,
+        grader_skipped: bool,
+        cache_hit: bool,
+        latency_ms: float,
+        stage_timings: StageTimings,
+    ) -> None:
+        """Emit a single structured JSON event consumed by CloudWatch Log Metric Filters."""
+        fields: dict[str, Any] = {
+            "event": "rag_query_completed",
+            "endpoint": endpoint,
+            "abstained": abstained,
+            "abstention_reason": abstention_reason,
+            "crag_retries": crag_retries,
+            "reranker_used": reranker_used,
+            "grader_skipped": grader_skipped,
+            "cache_hit": cache_hit,
+            "latency_ms": latency_ms,
+            "rewrite_ms": stage_timings.rewrite_ms,
+            "retrieve_ms": stage_timings.retrieve_ms,
+            "rerank_ms": stage_timings.rerank_ms,
+            "grade_ms": stage_timings.grade_ms,
+        }
+        if stage_timings.ttft_ms is not None:
+            fields["ttft_ms"] = stage_timings.ttft_ms
+        logger.info("RAG query completed", extra={"extra_fields": fields})
+
     async def _finalize_cache_hit(
         self,
         *,
@@ -370,7 +451,22 @@ class CorrectiveRAGPipeline:
                 completion_tokens=0,
                 latency_ms=latency_ms,
                 cache_hit=True,
+                abstained=response.abstained,
+                crag_retries=response.metadata.crag_retries,
+                abstained_question=sanitized_q if response.abstained else None,
+                rewritten_query=rewritten_q if response.abstained else None,
             ),
+        )
+        self._log_query_telemetry(
+            endpoint="query",
+            abstained=response.abstained,
+            abstention_reason=None,
+            crag_retries=response.metadata.crag_retries,
+            reranker_used=response.metadata.reranker_used,
+            grader_skipped=response.metadata.grader_skipped,
+            cache_hit=True,
+            latency_ms=latency_ms,
+            stage_timings=response.metadata.stage_timings,
         )
         return response
 
@@ -382,6 +478,12 @@ class CorrectiveRAGPipeline:
         sanitized_q: str,
         latency_ms: float,
     ) -> QueryResponse:
+        timings = StageTimings(
+            rewrite_ms=final_state.get("rewrite_ms", 0.0),
+            retrieve_ms=final_state.get("retrieve_ms", 0.0),
+            rerank_ms=final_state.get("rerank_ms", 0.0),
+            grade_ms=final_state.get("grade_ms", 0.0),
+        )
         return QueryResponse(
             answer=final_state["answer"],
             citations=final_state.get("citations", []),
@@ -396,8 +498,10 @@ class CorrectiveRAGPipeline:
                 cache_hit=False,
                 crag_retries=final_state.get("attempt", 0),
                 reranker_used=final_state.get("reranker_used", False),
+                grader_skipped=final_state.get("grader_skipped", False),
                 rewritten_query=final_state.get("rewritten_query", sanitized_q),
                 latency_ms=latency_ms,
+                stage_timings=timings,
                 prompt_tokens=final_state.get("prompt_tokens", 0),
                 completion_tokens=final_state.get("completion_tokens", 0),
             ),
@@ -433,7 +537,9 @@ class CorrectiveRAGPipeline:
                     start=start,
                 )
 
+        t_rewrite = time.perf_counter()
         rewritten_q = await self.query_transformer.rewrite(sanitized_q, history, attempt=0)
+        initial_rewrite_ms = round((time.perf_counter() - t_rewrite) * 1000, 2)
         can_post_cache = req.use_cache and not is_meta_conversation_query(sanitized_q)
         graph_input: RAGState = {
             "question": req.question,
@@ -446,6 +552,11 @@ class CorrectiveRAGPipeline:
             "attempt": 0,
             "prompt_tokens": 0,
             "completion_tokens": 0,
+            "rewrite_ms": initial_rewrite_ms,
+            "retrieve_ms": 0.0,
+            "rerank_ms": 0.0,
+            "grade_ms": 0.0,
+            "grader_skipped": False,
         }
 
         if can_post_cache:
@@ -511,7 +622,8 @@ class CorrectiveRAGPipeline:
             response.answer,
         )
 
-        # Persist usage log to DynamoDB for cost/SLO tracking
+        # Persist usage & optional abstention audit log to DynamoDB for cost/SLO/corpus-gap tracking
+        abstention_reason = final_state.get("abstention_reason")
         await asyncio.to_thread(
             self.db.put_usage,
             UsageRecord(
@@ -523,7 +635,23 @@ class CorrectiveRAGPipeline:
                 completion_tokens=response.metadata.completion_tokens,
                 latency_ms=response.metadata.latency_ms,
                 cache_hit=False,
+                abstained=response.abstained,
+                crag_retries=response.metadata.crag_retries,
+                abstention_reason=abstention_reason if response.abstained else None,
+                abstained_question=sanitized_q if response.abstained else None,
+                rewritten_query=response.metadata.rewritten_query if response.abstained else None,
             ),
+        )
+        self._log_query_telemetry(
+            endpoint="query",
+            abstained=response.abstained,
+            abstention_reason=abstention_reason if response.abstained else None,
+            crag_retries=response.metadata.crag_retries,
+            reranker_used=response.metadata.reranker_used,
+            grader_skipped=response.metadata.grader_skipped,
+            cache_hit=False,
+            latency_ms=response.metadata.latency_ms,
+            stage_timings=response.metadata.stage_timings,
         )
         return response
 
@@ -538,8 +666,13 @@ class CorrectiveRAGPipeline:
         start: float,
     ) -> AsyncIterator[str]:
         cached_answer = str(cached.get("answer", ""))
+        ttft_ms = round((time.perf_counter() - start) * 1000, 2)
         yield f"data: {json.dumps({'type': 'token', 'content': cached_answer})}\n\n"
         latency_ms = round((time.perf_counter() - start) * 1000, 2)
+        cached_abstained = bool(cached.get("abstained", False))
+        cached_meta = cached.get("metadata", {})
+        cached_retries = int(cached_meta.get("crag_retries", 0))
+        cached_rewritten = str(cached_meta.get("rewritten_query", sanitized_q))
         await asyncio.to_thread(
             self.cache.append_history, tenant.tenant_id, session_id, sanitized_q, cached_answer
         )
@@ -550,20 +683,36 @@ class CorrectiveRAGPipeline:
                 tenant_id=tenant.tenant_id,
                 user_id=tenant.user_id,
                 model_id=str(
-                    cached.get("metadata", {}).get("model_answer", self.settings.llm_answer_model)
+                    cached_meta.get("model_answer", self.settings.llm_answer_model)
                 ),
                 prompt_tokens=0,
                 completion_tokens=0,
                 latency_ms=latency_ms,
                 cache_hit=True,
+                abstained=cached_abstained,
+                crag_retries=cached_retries,
+                abstained_question=sanitized_q if cached_abstained else None,
+                rewritten_query=cached_rewritten if cached_abstained else None,
             ),
+        )
+        self._log_query_telemetry(
+            endpoint="stream",
+            abstained=cached_abstained,
+            abstention_reason=None,
+            crag_retries=cached_retries,
+            reranker_used=bool(cached_meta.get("reranker_used", False)),
+            grader_skipped=bool(cached_meta.get("grader_skipped", False)),
+            cache_hit=True,
+            latency_ms=latency_ms,
+            stage_timings=StageTimings(ttft_ms=ttft_ms),
         )
         done_payload = {
             "type": "done",
             "citations": cached.get("citations", []),
-            "abstained": bool(cached.get("abstained", False)),
+            "abstained": cached_abstained,
             "grounding_score": float(cached.get("grounding_score", 1.0)),
             "cache_hit": True,
+            "ttft_ms": ttft_ms,
         }
         yield f"data: {json.dumps(done_payload)}\n\n"
 
@@ -599,7 +748,9 @@ class CorrectiveRAGPipeline:
                     yield event
                 return
 
+        t_rewrite = time.perf_counter()
         rewritten_q = await self.query_transformer.rewrite(sanitized_q, history, attempt=0)
+        initial_rewrite_ms = round((time.perf_counter() - t_rewrite) * 1000, 2)
         can_post_cache = req.use_cache and not is_meta_conversation_query(sanitized_q)
 
         # Phase 2: Post-rewrite cache lookup
@@ -657,19 +808,39 @@ class CorrectiveRAGPipeline:
                     "attempt": 0,
                     "prompt_tokens": 0,
                     "completion_tokens": 0,
+                    "rewrite_ms": initial_rewrite_ms,
+                    "retrieve_ms": 0.0,
+                    "rerank_ms": 0.0,
+                    "grade_ms": 0.0,
+                    "grader_skipped": False,
                 }
             )
             chunks = retrieval_state.get("retrieved_chunks", [])
             tpl = self.prompts.get("grounded_answer")
+            final_rewritten_q = retrieval_state.get("rewritten_query", rewritten_q)
+            crag_retries = retrieval_state.get("attempt", 0)
+            reranker_used = retrieval_state.get("reranker_used", False)
+            grader_skipped = retrieval_state.get("grader_skipped", False)
 
             if not chunks or not retrieval_state.get("docs_relevant", False):
                 abstention_msg = (
                     "I do not have enough information in the provided documents to answer that."
                 )
+                abstention_reason: Literal["no_chunks", "grade_failed", "output_guard"] = (
+                    "no_chunks" if not chunks else "grade_failed"
+                )
+                ttft_ms = round((time.perf_counter() - start) * 1000, 2)
                 yield f"data: {json.dumps({'type': 'token', 'content': abstention_msg})}\n\n"
                 latency_ms = round((time.perf_counter() - start) * 1000, 2)
                 est_prompt = retrieval_state.get("prompt_tokens", 0)
                 est_comp = retrieval_state.get("completion_tokens", 0)
+                stage_timings = StageTimings(
+                    rewrite_ms=retrieval_state.get("rewrite_ms", initial_rewrite_ms),
+                    retrieve_ms=retrieval_state.get("retrieve_ms", 0.0),
+                    rerank_ms=retrieval_state.get("rerank_ms", 0.0),
+                    grade_ms=retrieval_state.get("grade_ms", 0.0),
+                    ttft_ms=ttft_ms,
+                )
                 if can_post_cache:
                     abstained_resp = QueryResponse(
                         answer=abstention_msg,
@@ -683,10 +854,12 @@ class CorrectiveRAGPipeline:
                             prompt_version=tpl.version_tag,
                             index_alias=self.store.alias_name,
                             cache_hit=False,
-                            crag_retries=retrieval_state.get("attempt", 0),
-                            reranker_used=retrieval_state.get("reranker_used", False),
-                            rewritten_query=retrieval_state.get("rewritten_query", rewritten_q),
+                            crag_retries=crag_retries,
+                            reranker_used=reranker_used,
+                            grader_skipped=grader_skipped,
+                            rewritten_query=final_rewritten_q,
                             latency_ms=latency_ms,
+                            stage_timings=stage_timings,
                             prompt_tokens=est_prompt,
                             completion_tokens=est_comp,
                         ),
@@ -719,20 +892,39 @@ class CorrectiveRAGPipeline:
                         completion_tokens=est_comp,
                         latency_ms=latency_ms,
                         cache_hit=False,
+                        abstained=True,
+                        crag_retries=crag_retries,
+                        abstention_reason=abstention_reason,
+                        abstained_question=sanitized_q,
+                        rewritten_query=final_rewritten_q,
                     ),
                 )
+                self._log_query_telemetry(
+                    endpoint="stream",
+                    abstained=True,
+                    abstention_reason=abstention_reason,
+                    crag_retries=crag_retries,
+                    reranker_used=reranker_used,
+                    grader_skipped=grader_skipped,
+                    cache_hit=False,
+                    latency_ms=latency_ms,
+                    stage_timings=stage_timings,
+                )
                 yield (
-                    f"data: {json.dumps({'type': 'done', 'citations': [], 'abstained': True, 'grounding_score': 1.0, 'cache_hit': False})}\n\n"
+                    f"data: {json.dumps({'type': 'done', 'citations': [], 'abstained': True, 'grounding_score': 1.0, 'cache_hit': False, 'ttft_ms': ttft_ms})}\n\n"
                 )
                 return
 
             rendered_user = tpl.render_user(context=_format_context(chunks), question=sanitized_q)
             full_tokens: list[str] = []
+            stream_ttft_ms: float | None = None
             async for token in self.gateway.stream_chat_completion(
                 system_prompt=tpl.system,
                 user_prompt=rendered_user,
                 model=self.settings.llm_answer_model,
             ):
+                if stream_ttft_ms is None:
+                    stream_ttft_ms = round((time.perf_counter() - start) * 1000, 2)
                 full_tokens.append(token)
                 yield f"data: {json.dumps({'type': 'token', 'content': token})}\n\n"
 
@@ -741,11 +933,22 @@ class CorrectiveRAGPipeline:
             citations_models = [] if checked.abstained else self._build_citations(chunks)
             citations_dicts = [c.model_dump() for c in citations_models]
             latency_ms = round((time.perf_counter() - start) * 1000, 2)
+            if stream_ttft_ms is None:
+                stream_ttft_ms = latency_ms
             est_prompt_tokens = retrieval_state.get("prompt_tokens", 0) + len(rendered_user.split())
             est_completion_tokens = retrieval_state.get("completion_tokens", 0) + len(
                 checked.answer.split()
             )
-            reranker_used = retrieval_state.get("reranker_used", False)
+            stage_timings = StageTimings(
+                rewrite_ms=retrieval_state.get("rewrite_ms", initial_rewrite_ms),
+                retrieve_ms=retrieval_state.get("retrieve_ms", 0.0),
+                rerank_ms=retrieval_state.get("rerank_ms", 0.0),
+                grade_ms=retrieval_state.get("grade_ms", 0.0),
+                ttft_ms=stream_ttft_ms,
+            )
+            stream_abstention_reason: Literal["no_chunks", "grade_failed", "output_guard"] | None = (
+                "output_guard" if checked.abstained else None
+            )
 
             if can_post_cache:
                 ttl = self._select_cache_ttl(
@@ -765,10 +968,12 @@ class CorrectiveRAGPipeline:
                         prompt_version=tpl.version_tag,
                         index_alias=self.store.alias_name,
                         cache_hit=False,
-                        crag_retries=retrieval_state.get("attempt", 0),
+                        crag_retries=crag_retries,
                         reranker_used=reranker_used,
-                        rewritten_query=retrieval_state.get("rewritten_query", rewritten_q),
+                        grader_skipped=grader_skipped,
+                        rewritten_query=final_rewritten_q,
                         latency_ms=latency_ms,
+                        stage_timings=stage_timings,
                         prompt_tokens=est_prompt_tokens,
                         completion_tokens=est_completion_tokens,
                     ),
@@ -802,7 +1007,23 @@ class CorrectiveRAGPipeline:
                     completion_tokens=est_completion_tokens,
                     latency_ms=latency_ms,
                     cache_hit=False,
+                    abstained=checked.abstained,
+                    crag_retries=crag_retries,
+                    abstention_reason=stream_abstention_reason,
+                    abstained_question=sanitized_q if checked.abstained else None,
+                    rewritten_query=final_rewritten_q if checked.abstained else None,
                 ),
+            )
+            self._log_query_telemetry(
+                endpoint="stream",
+                abstained=checked.abstained,
+                abstention_reason=stream_abstention_reason,
+                crag_retries=crag_retries,
+                reranker_used=reranker_used,
+                grader_skipped=grader_skipped,
+                cache_hit=False,
+                latency_ms=latency_ms,
+                stage_timings=stage_timings,
             )
             done_payload = {
                 "type": "done",
@@ -810,5 +1031,6 @@ class CorrectiveRAGPipeline:
                 "abstained": checked.abstained,
                 "grounding_score": checked.grounding_score,
                 "cache_hit": False,
+                "ttft_ms": stream_ttft_ms,
             }
             yield f"data: {json.dumps(done_payload)}\n\n"

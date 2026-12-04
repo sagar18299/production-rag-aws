@@ -11,7 +11,8 @@ A complete, production-hardened Retrieval-Augmented Generation (RAG) platform en
 | Production Failure Mode | Engineering Solution Built |
 | --- | --- |
 | **Poor Recall & Lost Context** | Parent-Child (Small-to-Big) chunking with SHA-256 deterministic UUIDs; Qdrant Hybrid Search (1024-dim Titan v2 Dense + BM25 Sparse fused via RRF); Cohere Rerank 3.5 / Amazon Rerank v1 with circuit-breaker fallback. |
-| **Hallucinations & Weak Follow-Ups** | LangGraph Corrective RAG (CRAG): history-aware query rewrite → hybrid retrieve → rerank → relevance grading → retry loop → inline-cited answer or clean abstention, plus meta-conversation detection and SSE streaming. |
+| **Hallucinations & Weak Follow-Ups** | LangGraph Corrective RAG (CRAG): history-aware query rewrite → hybrid retrieve → rerank → batched top-3 relevance grading (with optional high-confidence rerank short-circuiting) → retry loop → inline-cited answer or clean abstention, plus meta-conversation detection, stage timings, and SSE TTFT streaming. |
+| **Silent Retrieval Drift & Corpus Gaps** | Zero-latency CloudWatch Log Metric Filters (`RagQueryTotal`, `RagQueryAbstained`, `RagCragRetries`, `RagPreStreamTtftMs`), a `>25%` abstention-rate Metric Math alarm + CloudWatch Dashboard, and PII-redacted DynamoDB abstention logging with `export_abstentions_to_golden()` for golden-dataset expansion. |
 | **Cross-Tenant / Cross-Role Leaks** | Amazon Cognito RS256 JWT + RBAC; mandatory `tenant_id` & `access_roles` vector ACL filters; versioned, user- and role-scoped Redis cache keys (`rag:cache:{tenant_id}:v{namespace_version}:{user_id}:{role_sig}:{q_hash}`). |
 | **Prompt Injection & PII Exposure** | Input regex prompt-injection blocking, automated PII redaction (email, SSN, phone, AWS keys), optional AWS Bedrock Guardrails API, and output grounding verification. |
 | **Vendor Lock-In, Throttling & Static Keys** | Stateless LiteLLM Proxy routing logical aliases (`rag-answer`, `rag-fast`, `rag-embed`, `rag-rerank`) to AWS Bedrock (Claude Sonnet 4.5, Nova Pro/Lite, Titan v2, Cohere Rerank) via keyless ECS IAM Task Roles over VPC PrivateLink, with multi-region & Groq failover. |
@@ -24,9 +25,10 @@ A complete, production-hardened Retrieval-Augmented Generation (RAG) platform en
 
 - **Stateless LLM Gateway (`litellm_config.yaml`):** Routes logical aliases (`rag-answer`, `rag-fast`, `rag-embed`, `rag-rerank`) to **AWS Bedrock** (Claude Sonnet 4.5 / Amazon Nova Pro & Lite / Titan Text Embeddings v2 / Cohere Rerank 3.5) with automatic cross-region and **Groq** failover, zero static AWS keys (ECS IAM Task Role), and VPC PrivateLink routing.
 - **Hybrid Retrieval & Zero-Downtime Re-Indexing:** Multi-format loaders (`PDF`, `MD`, `TXT`, `CSV`, `HTML`), Parent-Child chunking with SHA-256 idempotency, Qdrant Dense + Sparse (BM25) search fused via **RRF**, Cross-Encoder reranking, mandatory `tenant_id` + `access_roles` ACL payload filtering, and atomic alias swaps (`POST /v1/index/alias`).
-- **Corrective RAG (LangGraph):** `rewrite → retrieve_and_rerank → grade → retry/generate` state machine with versioned YAML prompts (`prompts/*.yaml`), meta-conversation handling, inline citations, grounding score, clean abstention, and real-time SSE streaming.
+- **Corrective RAG (LangGraph):** `rewrite → retrieve_and_rerank → grade → retry/generate` state machine with versioned YAML prompts (`prompts/*.yaml`), batched top-3 relevance grading, optional rerank score short-circuiting (`RERANK_SKIP_GRADE_THRESHOLD`), meta-conversation handling, inline citations, grounding score, clean abstention, per-stage latency breakdown (`stage_timings`), and real-time SSE streaming with `ttft_ms`.
 - **Guardrails & Multi-Tenancy:** Prompt-injection detection, PII redaction, optional **AWS Bedrock Guardrails**, Cognito RS256 JWT / API-Key dev auth, and versioned tenant/user/role-scoped Redis caching (`rag:cache:{tenant_id}:v{namespace_version}:{user_id}:{role_sig}:{q_hash}`).
-- **Serverless Operational Store (Amazon DynamoDB):** On-Demand DynamoDB tables (over a free VPC Gateway Endpoint) for **Document Registry**, **User Feedback (`👍/👎`)**, and **Per-Request Token Usage Logs**.
+- **Serverless Operational Store (Amazon DynamoDB):** On-Demand DynamoDB tables (over a free VPC Gateway Endpoint) for **Document Registry**, **User Feedback (`👍/👎`)**, and **Per-Request Token Usage & Abstention Audit Logs** (PII-redacted `abstained_question`, `rewritten_query`, `abstention_reason` stored only on abstentions, with `export_abstentions_to_golden()` for corpus-gap discovery).
+- **Zero-Latency CRAG Observability (`infra/terraform/observability.tf`):** Single structured `rag_query_completed` JSON telemetry log per request (zero PII, zero hot-path `PutMetricData` overhead) feeding CloudWatch Log Metric Filters, a `>25%` abstention-rate Metric Math alarm, and the `rag-observability` CloudWatch Dashboard (abstention rate, CRAG retries, SSE TTFT p50/p95, ALB p95/5xx, SQS DLQ).
 - **Async Ingestion Pipeline:** `S3 → SQS (+ DLQ) → ECS Ingestion Worker` for scalable async processing, plus synchronous mode for instant local dev.
 - **Interactive Console (`ui/streamlit_app.py`):** Cognito Sign-In + Multi-Tenant ACL Simulator (*Acme Admin*, *Acme Engineer*, *Beta Corp*), file upload with role tags, citations expander, and latency/grounding telemetry.
 
@@ -134,13 +136,13 @@ uv run locust -f load_tests/locustfile.py --host http://localhost:8000
 ├── src/prod_rag/
 │   ├── api/            # FastAPI app, Cognito/API-Key deps, routes (query, ingest, health)
 │   ├── cache/          # Tenant/user/role-scoped Redis cache, chat history, rate limiting
-│   ├── evaluation/     # Golden-dataset RAG metrics (HitRate@5, MRR@5, Faithfulness)
+│   ├── evaluation/     # Golden-dataset RAG metrics (HitRate@5, MRR@5, Faithfulness, AbstentionRate) & exporters
 │   ├── gateway/        # OpenAI-compatible LiteLLM client + offline dev fallback
 │   ├── guardrails/     # Prompt-injection detection, PII redaction, Bedrock & output guards
 │   ├── ingestion/      # Multi-format loaders, Parent-Child chunker, indexer, SQS worker
 │   ├── prompts/        # Versioned YAML prompt registry
 │   ├── retrieval/      # Dense+Sparse embedder, Qdrant hybrid store, query rewrite, reranker
-│   ├── storage/        # On-Demand DynamoDB store (documents, feedback, token usage)
+│   ├── storage/        # On-Demand DynamoDB store (documents, feedback, token usage & abstention logs)
 │   └── workflow/       # LangGraph Corrective RAG (CRAG) state machine
 ├── prompts/            # Externalized YAML prompt templates (v1)
 ├── ui/                 # Streamlit Console & Multi-Tenant ACL Simulator

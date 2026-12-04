@@ -333,3 +333,118 @@ def test_negative_cache_and_alias_swap_invalidation(client: TestClient) -> None:
     )
     assert q_after_swap.status_code == 200
     assert q_after_swap.json()["metadata"]["cache_hit"] is False
+
+
+def test_stage_timings_ttft_and_abstention_export(client: TestClient, tmp_path: Path) -> None:
+    import json as _json
+
+    from prod_rag.evaluation.runner import export_abstentions_to_golden
+
+    # Ingest a document and run a streaming query to verify stage_timings & ttft_ms
+    r_in = client.post(
+        "/v1/ingest",
+        headers=ADMIN_HEADERS,
+        json={
+            "doc_id": "obs-doc-1",
+            "source": "observability.md",
+            "content": "CloudWatch tracks abstention rates and SSE time-to-first-token latency.",
+            "access_roles": ["engineering"],
+        },
+    )
+    assert r_in.status_code == 200
+
+    q_ok = client.post(
+        "/v1/query",
+        headers=ADMIN_HEADERS,
+        json={"question": "What does CloudWatch track?", "use_cache": False},
+    )
+    assert q_ok.status_code == 200
+    meta = q_ok.json()["metadata"]
+    assert "stage_timings" in meta
+    assert meta["stage_timings"]["retrieve_ms"] >= 0.0
+    assert meta["grader_skipped"] is False
+
+    stream_resp = client.post(
+        "/v1/query/stream",
+        headers=ADMIN_HEADERS,
+        json={"question": "What does CloudWatch track?", "use_cache": False},
+    )
+    assert stream_resp.status_code == 200
+    done_events = [
+        _json.loads(line.removeprefix("data: "))
+        for line in stream_resp.text.splitlines()
+        if line.startswith("data: ")
+        and _json.loads(line.removeprefix("data: ")).get("type") == "done"
+    ]
+    assert len(done_events) == 1
+    assert isinstance(done_events[0]["ttft_ms"], float)
+    assert done_events[0]["ttft_ms"] >= 0.0
+
+    # Trigger two identical abstentions and verify DynamoDB logging + deduplicated golden export
+    for _ in range(2):
+        q_abs = client.post(
+            "/v1/query",
+            headers=ADMIN_HEADERS,
+            json={"question": "What is the Jupiter orbital fuel budget?", "use_cache": False},
+        )
+        assert q_abs.status_code == 200
+        assert q_abs.json()["abstained"] is True
+
+    db = client.app.state.container.db  # type: ignore[union-attr]
+    abstentions = db.list_abstentions("acme")
+    assert len(abstentions) >= 2
+    assert all(rec.abstained is True for rec in abstentions)
+    assert any(
+        rec.abstained_question == "What is the Jupiter orbital fuel budget?"
+        and rec.rewritten_query
+        and rec.abstention_reason in ("no_chunks", "grade_failed", "output_guard")
+        for rec in abstentions
+    )
+
+    export_file = tmp_path / "abstentions_golden.json"
+    count = export_abstentions_to_golden(db, "acme", export_file)
+    assert count >= 1
+    exported = _json.loads(export_file.read_text(encoding="utf-8"))
+    jupiter_rows = [
+        row for row in exported if row["question"] == "What is the Jupiter orbital fuel budget?"
+    ]
+    assert len(jupiter_rows) == 1
+    assert "TODO_CORPUS_GAP" in jupiter_rows[0]["reference_answer"]
+
+
+@pytest.mark.asyncio
+async def test_rerank_short_circuit_skips_llm_grader() -> None:
+    from prod_rag.api.deps import AppContainer
+    from prod_rag.config import Settings
+    from prod_rag.models.schemas import RetrievedChunk, TenantContext
+
+    cfg = Settings(
+        app_env="test",
+        llm_gateway_mode="offline",
+        qdrant_url=":memory:",
+        dynamodb_mode="memory",
+        redis_url="",
+        rerank_skip_grade_threshold=0.80,
+    )
+    container = AppContainer.build(cfg)
+    chunk = RetrievedChunk(
+        chunk_id="c1",
+        doc_id="d1",
+        parent_id="p1",
+        source="doc.md",
+        child_text="RTO is 30 minutes.",
+        parent_text="RTO is 30 minutes.",
+        score=0.9,
+        rerank_score=0.92,
+    )
+    grade_out = await container.pipeline._node_grade(
+        {
+            "rewritten_query": "What is RTO?",
+            "retrieved_chunks": [chunk],
+            "reranker_used": True,
+            "attempt": 0,
+            "tenant": TenantContext(tenant_id="acme", user_id="u1", roles=["engineering"]),
+        }
+    )
+    assert grade_out["docs_relevant"] is True
+    assert grade_out["grader_skipped"] is True

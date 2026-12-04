@@ -77,3 +77,4 @@ class EvalSummary:
     ndcg_at_5: float
     faithfulness: float
     relevancy: float
+    abstention_rate: float = 0.0
